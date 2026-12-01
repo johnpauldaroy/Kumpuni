@@ -240,16 +240,33 @@ internal static class Checks
             Inventory = absent, Queue = new(1801), Policy = new(null, null, "Named pipes", RpcTransportManaged: false),
             Connectivity = ipcOpened.Connectivity! with { Session = new(0, 2, true), PrintServerError = 1801 }
         };
-        Check("TCP restore requires a reachable published share and preserves managed or uncertain policy",
+        Report managementUnknown = namedPipeFailure with
+        {
+            Policy = namedPipeFailure.Policy! with
+            {
+                RpcTransportManaged = null, RpcManagementCheck = new(null, "IsDeviceRegisteredWithManagement", unchecked((int)0x80070005))
+            }
+        };
+        Check("TCP restore requires a reachable published share and sends uncertain management to the elevated check",
             DecisionFor(TaskKind.Connect, namedPipeFailure).Action == Repair.RestoreTcpPrintRpc
             && Diagnose.Elevated(Repair.RestoreTcpPrintRpc) && RpcTransportRepair.Apply(new("localhost", "Printer")) == 87
-            && new bool?[] { true, null }.All(managed => DecisionFor(TaskKind.Connect,
-                namedPipeFailure with { Policy = namedPipeFailure.Policy! with { RpcTransportManaged = managed } }).Action == Repair.None)
+            && DecisionFor(TaskKind.Connect, namedPipeFailure with
+            {
+                Policy = namedPipeFailure.Policy! with { RpcTransportManaged = true }
+            }).Action == Repair.None
+            && DecisionFor(TaskKind.Connect, managementUnknown) is { Action: Repair.RestoreTcpPrintRpc } unknown
+            && unknown.Details.Contains("administrator check")
             && DecisionFor(TaskKind.Connect, namedPipeFailure with
             {
                 Connectivity = namedPipeFailure.Connectivity! with { Session = new(0, 2, false) }
             }).Action == Repair.None
             && DecisionFor(TaskKind.Connect, namedPipeFailure with { Network = new(true, false, true) }).Action == Repair.None);
+        Check("TCP restore blocks confirmed or uncertain management after elevation and exports the Windows management check",
+            RpcTransportRepair.ManagementBlock(false) == 0
+            && RpcTransportRepair.DescribeResult(RpcTransportRepair.ManagementBlock(true)) is { Verified: false, Code: 1260 }
+            && RpcTransportRepair.DescribeResult(RpcTransportRepair.ManagementBlock(null)) is { Verified: false, Code: 1359 }
+            && SharedRepair.SerializeReport(target, TaskKind.Connect, null, managementUnknown, DecisionFor(TaskKind.Connect, managementUnknown),
+                null, false, null).Contains("IsDeviceRegisteredWithManagement"));
         Report rpcBlocked = ipcOpened with
         {
             Inventory = absent,

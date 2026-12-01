@@ -699,6 +699,9 @@ internal sealed class MainForm : Form
             output.AppendLine($"Protected print required by policy: {PolicyText(policy.ProtectedPrintRequired)}")
                 .AppendLine($"Administrator-only driver install policy: {PolicyText(policy.DriverInstallationAdminOnly)}")
                 .AppendLine($"Configured outgoing print RPC transport: {policy.RpcTransport ?? "No setting found"}");
+            if (policy.RpcManagementCheck is RpcManagementCheck management)
+                output.AppendLine($"Print RPC management check: {management.Source}, "
+                    + (management.Error is int error ? ErrorText(error) : management.Managed == true ? "Management detected" : "No management detected"));
         }
         else
             output.AppendLine("Print policy settings: unavailable");

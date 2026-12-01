@@ -282,10 +282,11 @@ internal static class Worker
             using var pointAndPrint = Registry.LocalMachine.OpenSubKey($@"{printers}\PointAndPrint");
             using var rpc = Registry.LocalMachine.OpenSubKey($@"{printers}\RPC");
             string? transport = rpc?.GetValue(RpcTransportRepair.ValueName) switch { 0 => "TCP", 1 => "Named pipes", _ => null };
+            RpcManagementCheck? management = transport == "Named pipes" ? RpcTransportRepair.ReadManagement() : null;
             return new(
                 ReadSwitch(protectedPrint?.GetValue("WindowsProtectedPrintGroupPolicyState")),
                 ReadSwitch(pointAndPrint?.GetValue("RestrictDriverInstallationToAdministrators")),
-                transport, transport == "Named pipes" ? RpcTransportRepair.IsManaged() : null);
+                transport, management?.Managed, management);
         }
         catch (UnauthorizedAccessException) { return null; }
         catch (SecurityException) { return null; }

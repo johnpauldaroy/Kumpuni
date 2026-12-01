@@ -3,10 +3,13 @@ using System.Runtime.InteropServices;
 
 namespace Kumpuni;
 
+internal sealed record RpcManagementCheck(bool? Managed, string Source, int? Error = null);
+
 internal static class RpcTransportRepair
 {
     internal const string ValueName = "RpcUseNamedPipeProtocol";
     private const int Managed = 1260;
+    private const int ManagementUnverified = 1359;
     private const int Busy = 170;
     private const int SettingChanged = 1237;
     private const int RestartFailed = 1066;
@@ -16,7 +19,7 @@ internal static class RpcTransportRepair
         DialogResult choice = MessageBox.Show(owner,
             $"{target.Path}\n\nRestore the Windows TCP default for outgoing print RPC on this PC? "
             + "This affects all shared printers on this PC and restarts its Print Spooler after checking for jobs. "
-            + "Continue only if the Named pipes setting was a local troubleshooting change. Windows asks for administrator approval.",
+            + "Continue only if Named pipes was a local troubleshooting change. Kumpuni checks device management again after administrator approval.",
             MainForm.ActionLabel(Repair.RestoreTcpPrintRpc), MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
         return choice == DialogResult.OK
             ? await Worker.RunElevatedRepairAsync(target, Repair.RestoreTcpPrintRpc)
@@ -29,8 +32,9 @@ internal static class RpcTransportRepair
         if (SharingSettings.IsLocalHost(target) || IPAddress.TryParse(target.Host, out IPAddress? address) && IPAddress.IsLoopback(address)
             || Machine.Read() is not { Workstation: true, Build: >= 22621 })
             return 87;
-        if (IsManaged() != false)
-            return Managed;
+        int block = ManagementBlock(ReadManagement().Managed);
+        if (block != 0)
+            return block;
         (string? output, int error) = PowerShellJson.RunAsync(ResetScript, TimeSpan.FromSeconds(45)).GetAwaiter().GetResult();
         return error != 0 ? error : output?.Trim() == "\"ok\"" ? 0 : 13;
     }
@@ -38,32 +42,45 @@ internal static class RpcTransportRepair
     internal static ActionResult DescribeResult(int code) => code switch
     {
         0 => new("Windows removed the Named pipes override and restarted the Print Spooler. Kumpuni checks the queue again.", Verified: true),
-        Managed => new("Windows reports device management or could not confirm its management state. Ask the client administrator to review the print RPC policy.", Code: code),
+        Managed => new("The administrator check found device management. Ask IT to review the print RPC policy.", Code: code),
+        ManagementUnverified => new("The administrator check could not confirm device management status. Review the management check in the exported report.", Code: code),
         Busy => new("Windows reports pending print jobs, a busy Spooler, or another print repair. Finish the work and try again.", Code: code),
         SettingChanged => new("The outgoing RPC setting changed or was reapplied. Diagnose the current setting before retrying.", Code: code),
         RestartFailed => new("Windows could not restart the Print Spooler. Kumpuni attempted to restore the previous RPC setting. Diagnose before retrying.", Code: code),
         _ => new("Windows did not verify the TCP repair. Check the current print RPC setting and Spooler state before retrying.", Code: code)
     };
 
-    internal static bool? IsManaged()
+    internal static int ManagementBlock(bool? managed) => managed switch { true => Managed, false => 0, null => ManagementUnverified };
+
+    internal static RpcManagementCheck ReadManagement()
     {
+        string source = nameof(NetGetJoinInformation);
         try
         {
             int result = NetGetJoinInformation(null, out IntPtr joinName, out int joinType);
             if (joinName != IntPtr.Zero)
                 NetApiBufferFree(joinName);
-            if (result != 0 || joinType is not (2 or 3))
-                return null;
+            if (result != 0)
+                return new(null, source, result);
             if (joinType == 3)
-                return true;
+                return new(true, source);
+            if (joinType is not (1 or 2)) // NetSetupUnjoined and NetSetupWorkgroupName both establish no domain join.
+                return new(null, source, 13);
 
+            source = nameof(NetGetAadJoinInformation);
             result = NetGetAadJoinInformation(null, out IntPtr joinInfo);
             try
             {
                 if (result != 0)
-                    return null;
-                if (joinInfo != IntPtr.Zero && Marshal.ReadInt32(joinInfo) == 1) // DSREG_DEVICE_JOIN
-                    return true;
+                    return new(null, source, result);
+                if (joinInfo != IntPtr.Zero)
+                {
+                    int entraType = Marshal.ReadInt32(joinInfo);
+                    if (entraType == 1) // DSREG_DEVICE_JOIN
+                        return new(true, source);
+                    if (entraType != 2) // DSREG_WORKPLACE_JOIN does not establish device management by itself.
+                        return new(null, source, 13);
+                }
             }
             finally
             {
@@ -71,10 +88,14 @@ internal static class RpcTransportRepair
                     NetFreeAadJoinInformation(joinInfo);
             }
 
+            source = nameof(IsDeviceRegisteredWithManagement);
             result = IsDeviceRegisteredWithManagement(out bool enrolled, 0, IntPtr.Zero);
-            return result == 0 ? enrolled : null;
+            return result == 0 ? new(enrolled, source) : new(null, source, result);
         }
-        catch (Exception error) when (error is DllNotFoundException or EntryPointNotFoundException) { return null; }
+        catch (Exception error) when (error is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return new(null, source, error.HResult);
+        }
     }
 
     private static readonly string ResetScript = $$"""

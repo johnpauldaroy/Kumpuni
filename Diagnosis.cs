@@ -61,7 +61,7 @@ internal sealed record Inventory(string[] Connections, string? Default, int Defa
 internal sealed record NetworkEvidence(bool? NameResolved, bool? RpcMapper, bool? Smb);
 internal sealed record PrintEvent(int Id, DateTime? Time, bool DriverRelated);
 internal sealed record PrintPolicy(bool? ProtectedPrintRequired, bool? DriverInstallationAdminOnly, string? RpcTransport,
-    bool? RpcTransportManaged = null);
+    bool? RpcTransportManaged = null, RpcManagementCheck? RpcManagementCheck = null);
 internal sealed record Report(Machine Machine, Inventory? Inventory, NetworkEvidence? Network,
     Observation? Queue, PrintEvent[] Events, bool EventsAvailable, string? UnavailableReason, PrintPolicy? Policy = null,
     SharingEvidence? Sharing = null, AdvancedSharing? Advanced = null, Observation? CachedQueue = null,
@@ -186,10 +186,14 @@ internal static class Diagnose
                 Network: { NameResolved: true, Smb: true, RpcMapper: true }, Queue.Code: 1801,
                 Connectivity: { Session: { Error: 0, SharePublished: true }, PrintServerError: 1801 } })
                 return new("The printer share is listed, but print RPC failed with the Named pipes override.", "Client administrator",
-                    report.Policy.RpcTransportManaged == false
-                        ? "If Named pipes was a temporary workaround, restore the Windows TCP default and recheck this queue."
-                        : "Ask the administrator who manages this PC to review Configure RPC connection settings and the host's TCP listener.",
-                    report.Policy.RpcTransportManaged == false ? Repair.RestoreTcpPrintRpc : Repair.None);
+                    report.Policy.RpcTransportManaged switch
+                    {
+                        false => "If Named pipes was a temporary workaround, restore the Windows TCP default and recheck this queue.",
+                        true => "Ask the administrator who manages this PC to review Configure RPC connection settings and the host's TCP listener.",
+                        null => "Windows could not determine device management status. If Named pipes was a local troubleshooting change, "
+                            + "choose Restore TCP for print RPC and let the administrator check run before any change."
+                    },
+                    report.Policy.RpcTransportManaged == true ? Repair.None : Repair.RestoreTcpPrintRpc);
 
             if (queue.Code == 1801 && smbOpened)
                 return new("SMB opened, but Windows could not open the shared print queue (0x00000709).", "Client user or print host operator",
