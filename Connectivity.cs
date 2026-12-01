@@ -211,6 +211,11 @@ internal static class Connectivity
         using WindowsIdentity identity = WindowsIdentity.GetCurrent();
         if (!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
             return 5;
+        if (action == Repair.RestoreTcpPrintRpc)
+        {
+            ActionResult result = Worker.WithPrintLock(() => RpcTransportRepair.DescribeResult(RpcTransportRepair.Apply(target)));
+            return result.Verified ? 0 : result.Code ?? 13;
+        }
         string? script = action switch
         {
             Repair.EnableSmbClient => BindingScript("ms_msclient"),

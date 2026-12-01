@@ -81,6 +81,8 @@ internal static class QuickRepair
         {
             if (action == Repair.SignInToHost)
                 return AttemptAsync(() => HostSignIn.SignInAsync(target, Form.ActiveForm));
+            if (action == Repair.RestoreTcpPrintRpc)
+                return AttemptAsync(() => RpcTransportRepair.ConfirmAsync(target, Form.ActiveForm));
             return AttemptAsync(() => Diagnose.Elevated(action)
                 ? ApplyElevatedAsync(target, action) : ApplyWorkerAsync("--repair", target.Path, action));
         }

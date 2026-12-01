@@ -6,7 +6,7 @@ namespace Kumpuni;
 
 internal enum TaskKind { Connect, Default, Print }
 internal enum Repair { None, Connect, Reconnect, SetDefault, TestPage, StartSpooler, StartHostSpooler, StartLanmanServer, RestoreRpcPrivacy, SignInToHost,
-    EnableSmbClient, EnableSmbServer, SecureHostSharing }
+    EnableSmbClient, EnableSmbServer, SecureHostSharing, RestoreTcpPrintRpc }
 
 internal sealed record Target(string Host, string Share)
 {
@@ -60,7 +60,8 @@ internal sealed record Inventory(string[] Connections, string? Default, int Defa
 
 internal sealed record NetworkEvidence(bool? NameResolved, bool? RpcMapper, bool? Smb);
 internal sealed record PrintEvent(int Id, DateTime? Time, bool DriverRelated);
-internal sealed record PrintPolicy(bool? ProtectedPrintRequired, bool? DriverInstallationAdminOnly, string? RpcTransport);
+internal sealed record PrintPolicy(bool? ProtectedPrintRequired, bool? DriverInstallationAdminOnly, string? RpcTransport,
+    bool? RpcTransportManaged = null);
 internal sealed record Report(Machine Machine, Inventory? Inventory, NetworkEvidence? Network,
     Observation? Queue, PrintEvent[] Events, bool EventsAvailable, string? UnavailableReason, PrintPolicy? Policy = null,
     SharingEvidence? Sharing = null, AdvancedSharing? Advanced = null, Observation? CachedQueue = null,
@@ -75,7 +76,7 @@ internal static class Diagnose
     internal const int SecureSmbBuild = 26100;
     internal const int PrintRpcSecurityError = 1825;
     internal static bool Elevated(Repair action) => action is Repair.StartSpooler or Repair.StartHostSpooler or Repair.StartLanmanServer
-        or Repair.RestoreRpcPrivacy or Repair.EnableSmbClient or Repair.EnableSmbServer or Repair.SecureHostSharing;
+        or Repair.RestoreRpcPrivacy or Repair.EnableSmbClient or Repair.EnableSmbServer or Repair.SecureHostSharing or Repair.RestoreTcpPrintRpc;
     internal const uint QueueNeedsAttention = 0x1 | 0x2 | 0x8 | 0x10 | 0x40 | 0x80 | 0x1000 | 0x100000;
 
     public static Decision Choose(TaskKind task, Target target, Report report, uint? reported)
@@ -180,6 +181,15 @@ internal static class Diagnose
                 && report.Machine is { Build: 22000, Revision: 258 or 282 or 318 })
                 return new("The client matches a historical Windows 11 regression build.", "IT administrator",
                     "Confirm the host and patch history against KB5007262. Apply a current supported update through IT.");
+
+            if (report is { Machine: { Workstation: true, Build: >= 22621 }, Policy.RpcTransport: "Named pipes",
+                Network: { NameResolved: true, Smb: true, RpcMapper: true }, Queue.Code: 1801,
+                Connectivity: { Session: { Error: 0, SharePublished: true }, PrintServerError: 1801 } })
+                return new("The printer share is listed, but print RPC failed with the Named pipes override.", "Client administrator",
+                    report.Policy.RpcTransportManaged == false
+                        ? "If Named pipes was a temporary workaround, restore the Windows TCP default and recheck this queue."
+                        : "Ask the administrator who manages this PC to review Configure RPC connection settings and the host's TCP listener.",
+                    report.Policy.RpcTransportManaged == false ? Repair.RestoreTcpPrintRpc : Repair.None);
 
             if (queue.Code == 1801 && smbOpened)
                 return new("SMB opened, but Windows could not open the shared print queue (0x00000709).", "Client user or print host operator",

@@ -264,6 +264,8 @@ internal static class SharedRepair
         Repair.EnableSmbServer => report.Connectivity?.Health is null ? null : !report.Connectivity.ServerBindingOff,
         Repair.SecureHostSharing => report.Connectivity?.Health is null || report.Sharing?.Firewall is not FirewallReading firewall
             ? null : report.Connectivity.Health.Categories is ["Private"] && firewall.ActiveProfiles == 2 && (firewall.EnabledLocally & 2) != 0,
+        Repair.RestoreTcpPrintRpc => report.Policy is PrintPolicy policy && report.Inventory?.SpoolerState is uint state
+            ? policy.RpcTransport is null or "TCP" && state == 4 : null,
         Repair.SignInToHost => report.Queue?.Code switch
         {
             0 => true,

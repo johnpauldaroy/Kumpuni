@@ -50,7 +50,7 @@ internal static class Worker
 
     public static async Task<ActionResult> RunElevatedRepairAsync(Target target, Repair action)
     {
-        bool networkAction = action is Repair.EnableSmbClient or Repair.EnableSmbServer or Repair.SecureHostSharing;
+        bool networkAction = action is Repair.EnableSmbClient or Repair.EnableSmbServer or Repair.SecureHostSharing or Repair.RestoreTcpPrintRpc;
         bool hostAction = action is Repair.StartHostSpooler or Repair.StartLanmanServer or Repair.RestoreRpcPrivacy;
         ProcessStartInfo info = StartInfo(networkAction ? "--network-repair" : hostAction ? "--host-repair" : "--start-spooler");
         if (hostAction || networkAction)
@@ -65,6 +65,7 @@ internal static class Worker
             Repair.EnableSmbClient => "Client for Microsoft Networks",
             Repair.EnableSmbServer => "File and Printer Sharing for Microsoft Networks",
             Repair.SecureHostSharing => "the network type and Windows Firewall",
+            Repair.RestoreTcpPrintRpc => "the outgoing print RPC setting",
             _ => "the Print Spooler"
         };
         info.UseShellExecute = true;
@@ -82,6 +83,8 @@ internal static class Worker
                 if (process.ExitCode == 1260)
                     return new("The active Windows firewall policy did not verify the required Private printing rules or firewall state.", Code: 1260);
             }
+            if (action == Repair.RestoreTcpPrintRpc)
+                return RpcTransportRepair.DescribeResult(process.ExitCode);
             if (process.ExitCode != 0)
                 return new($"Windows did not verify the requested change to {subject}.", Code: process.ExitCode);
             return action switch
@@ -278,10 +281,11 @@ internal static class Worker
             using var protectedPrint = Registry.LocalMachine.OpenSubKey($@"{printers}\WPP");
             using var pointAndPrint = Registry.LocalMachine.OpenSubKey($@"{printers}\PointAndPrint");
             using var rpc = Registry.LocalMachine.OpenSubKey($@"{printers}\RPC");
+            string? transport = rpc?.GetValue(RpcTransportRepair.ValueName) switch { 0 => "TCP", 1 => "Named pipes", _ => null };
             return new(
                 ReadSwitch(protectedPrint?.GetValue("WindowsProtectedPrintGroupPolicyState")),
                 ReadSwitch(pointAndPrint?.GetValue("RestrictDriverInstallationToAdministrators")),
-                rpc?.GetValue("RpcUseNamedPipeProtocol") switch { 0 => "TCP", 1 => "Named pipes", _ => null });
+                transport, transport == "Named pipes" ? RpcTransportRepair.IsManaged() : null);
         }
         catch (UnauthorizedAccessException) { return null; }
         catch (SecurityException) { return null; }

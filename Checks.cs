@@ -235,6 +235,21 @@ internal static class Checks
             && DecisionFor(TaskKind.Connect, ipcOpened with { Queue = new(5) }) is { Action: Repair.None } queueAccess
             && queueAccess.Details.Contains("Print permission")
             && DecisionFor(TaskKind.Connect, ipcOpened with { Queue = new(1326) }).Action == Repair.SignInToHost);
+        Report namedPipeFailure = ipcOpened with
+        {
+            Inventory = absent, Queue = new(1801), Policy = new(null, null, "Named pipes", RpcTransportManaged: false),
+            Connectivity = ipcOpened.Connectivity! with { Session = new(0, 2, true), PrintServerError = 1801 }
+        };
+        Check("TCP restore requires a reachable published share and preserves managed or uncertain policy",
+            DecisionFor(TaskKind.Connect, namedPipeFailure).Action == Repair.RestoreTcpPrintRpc
+            && Diagnose.Elevated(Repair.RestoreTcpPrintRpc) && RpcTransportRepair.Apply(new("localhost", "Printer")) == 87
+            && new bool?[] { true, null }.All(managed => DecisionFor(TaskKind.Connect,
+                namedPipeFailure with { Policy = namedPipeFailure.Policy! with { RpcTransportManaged = managed } }).Action == Repair.None)
+            && DecisionFor(TaskKind.Connect, namedPipeFailure with
+            {
+                Connectivity = namedPipeFailure.Connectivity! with { Session = new(0, 2, false) }
+            }).Action == Repair.None
+            && DecisionFor(TaskKind.Connect, namedPipeFailure with { Network = new(true, false, true) }).Action == Repair.None);
         Report rpcBlocked = ipcOpened with
         {
             Inventory = absent,
@@ -470,6 +485,18 @@ internal static class Checks
             && !blockedRpc.Ready
             && blockedRpc.SharedRun?.Steps is [{ Action: Repair.SignInToHost, StateMatches: false }]
             && blockedRpc.Steps is [{ Verified: false } blockedStep] && blockedStep.Message.Contains("could not authenticate"));
+        var transportSnapshots = new Queue<Report?>([namedPipeFailure,
+            rpcBlocked with { Policy = new(null, null, null) },
+            before with { Connectivity = ipcOpened.Connectivity },
+            after]);
+        QuickOutcome repairedTransport = QuickRepair.RunSharedAsync(new(target.Path, true, false), target,
+            () => Task.FromResult(transportSnapshots.Dequeue()),
+            _ => Task.FromResult(new ActionResult("Windows confirmed the action.", Verified: true))).GetAwaiter().GetResult();
+        Check("Restoring TCP rechecks the policy, offers RPC sign-in once and connects a verified print queue",
+            repairedTransport.Ready && transportSnapshots.Count == 0
+            && repairedTransport.SharedRun?.Steps is
+                [{ Action: Repair.RestoreTcpPrintRpc, StateMatches: true }, { Action: Repair.SignInToHost, StateMatches: true },
+                 { Action: Repair.Connect, StateMatches: true }]);
         var snapshots = new Queue<Report?>([healthy, after]);
         SharedRepairRun run = SharedRepair.ExecuteAsync(TaskKind.Default, target, before, null, false,
             _ => Task.FromResult(new ActionResult("Verified by Windows.", Verified: true)),

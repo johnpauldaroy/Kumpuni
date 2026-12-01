@@ -492,6 +492,8 @@ internal sealed class MainForm : Form
         {
             if (action == Repair.SignInToHost)
                 return await HostSignIn.SignInAsync(target, this);
+            if (action == Repair.RestoreTcpPrintRpc)
+                return await RpcTransportRepair.ConfirmAsync(target, this);
             ActionResult? result = Diagnose.Elevated(action)
                 ? await Worker.RunElevatedRepairAsync(target, action)
                 : (await Worker.RunAsync("--repair", target.Path, action))?.Action;
@@ -525,7 +527,7 @@ internal sealed class MainForm : Form
                 + "You can save the credential for other Windows apps. Windows handles the password.",
             _ => "Apply this repair?"
         };
-        if (MessageBox.Show(this, $"{_target.Path}\n\n{prompt}", ActionLabel(action),
+        if (action != Repair.RestoreTcpPrintRpc && MessageBox.Show(this, $"{_target.Path}\n\n{prompt}", ActionLabel(action),
             MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK)
             return;
 
@@ -534,7 +536,7 @@ internal sealed class MainForm : Form
         SetBusy(true, "Waiting for Windows to complete the selected action.");
         try
         {
-            if (action == Repair.SignInToHost && _report is Report first && _target is Target target)
+            if (action is Repair.SignInToHost or Repair.RestoreTcpPrintRpc && _report is Report first && _target is Target target)
             {
                 _run = await SharedRepair.ExecuteAsync(TaskKind.Connect, target, first, _reportedCode, false,
                     next => ExecuteActionAsync(target, next), () => ReadDiagnosisAsync(target));
@@ -552,7 +554,7 @@ internal sealed class MainForm : Form
                 _waiting.Stop();
                 _mutating = false;
                 Render();
-                SetBusy(false, action == Repair.SignInToHost && _run is not null
+                SetBusy(false, action is Repair.SignInToHost or Repair.RestoreTcpPrintRpc && _run is not null
                     ? _run.Summary : "Action finished. Diagnose again before applying another repair.");
             }
         }
@@ -976,6 +978,7 @@ internal sealed class MainForm : Form
         Repair.StartHostSpooler => "Start print host spooler",
         Repair.StartLanmanServer => "Start Server service (LanmanServer)",
         Repair.RestoreRpcPrivacy => "Restore RPC privacy",
+        Repair.RestoreTcpPrintRpc => "Restore TCP for print RPC",
         Repair.SignInToHost => "Sign in to print host",
         Repair.EnableSmbClient => "Turn on Client for Microsoft Networks",
         Repair.EnableSmbServer => "Turn on File and Printer Sharing",
