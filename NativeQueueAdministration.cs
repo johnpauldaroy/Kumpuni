@@ -36,8 +36,9 @@ internal static partial class NativePrinting
                 Catalog<QueueJobFlags> catalog = ReadCatalog<JobInfo1, QueueJobFlags>(
                     (IntPtr buffer, int size, out int needed, out int count) =>
                         EnumJobsW(handle, 0, (uint)jobLimit, 1, buffer, size, out needed, out count),
-                    job => new QueueJobFlags(job.Status));
-                jobs = SummarizeJobs(catalog.Items.Select(job => job.Status), catalog.Error, jobLimit);
+                    job => new QueueJobFlags(job.Status, IsGuest(Text(job.User) ?? "")));
+                jobs = SummarizeJobs(catalog.Items.Select(job => job.Status), catalog.Error, jobLimit)
+                    with { GuestOwned = catalog.Items.Count(job => job.Guest) };
             }
             finally { ClosePrinter(handle); }
         }
@@ -82,7 +83,7 @@ internal static partial class NativePrinting
         finally { Marshal.FreeHGlobal(buffer); }
     }
 
-    private sealed record QueueJobFlags(uint Status);
+    private sealed record QueueJobFlags(uint Status, bool Guest = false);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct AclSize { public uint AceCount, BytesInUse, BytesFree; }

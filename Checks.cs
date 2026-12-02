@@ -169,10 +169,10 @@ internal static class Checks
             && SharedRepair.Next(TaskKind.Connect, target, healthy with { Queue = new(1272) }, null, false, new HashSet<Repair>()) == Repair.SignInToHost
             && SharedRepair.Next(TaskKind.Connect, target, healthy with { Queue = new(1272) }, null, false,
                 new HashSet<Repair> { Repair.SignInToHost }) == Repair.None);
-        string suggestedAccount = HostSignIn.SuggestedAccount(target);
+        string suggestedAccount = @"PRINT01\printshare";
         System.Diagnostics.ProcessStartInfo credentialPrompt = HostSignIn.CredentialPrompt(target, suggestedAccount);
         Check("Persistent host sign-in invokes the Windows password prompt for the selected host without passing a password",
-            suggestedAccount == @"PRINT01\printshare" && HostSignIn.IsAccount(suggestedAccount)
+            HostSignIn.SuggestedAccount(target) == @"PRINT01\" && HostSignIn.IsAccount(suggestedAccount)
             && HostSignIn.SuggestedAccount(new("192.0.2.1", target.Share)) == ""
             && HostSignIn.IsAccount("operator@example.test") && !HostSignIn.IsAccount(@"PRINT01\operator /pass:invalid")
             && Path.GetFileName(credentialPrompt.FileName) == "cmdkey.exe" && credentialPrompt.UseShellExecute && credentialPrompt.Verb == ""
@@ -678,6 +678,28 @@ internal static class Checks
             new("QueueOverride", 0, 0, 1024, 0),
             new(new(0, "Configured", 3, 5), counts), new(0, 0, null, null));
         Report advancedReport = servingHost with { Sharing = servingHost.Sharing! with { Privacy = new(1) }, Advanced = current };
+        Report guestJobsHost = advancedReport with
+        {
+            Advanced = current with
+            {
+                Spool = current.Spool with { FreeBytes = 1024 }, Queue = current.Queue! with { Jobs = counts with { GuestOwned = 2 } }
+            }
+        };
+        ReportSummary guestSummary = ReportSummary.Build(target, guestJobsHost, DecisionFor(TaskKind.Connect, guestJobsHost));
+        Check("Guest-owned jobs on a host queue offer closing Guest connections, unless the host maps every sign-in to Guest",
+            DecisionFor(TaskKind.Connect, guestJobsHost).Action == Repair.CloseGuestSessions
+            && SharedRepair.Next(TaskKind.Connect, target, guestJobsHost, null, false, new HashSet<Repair>()) == Repair.CloseGuestSessions
+            && DecisionFor(TaskKind.Connect, guestJobsHost with
+            {
+                Sharing = guestJobsHost.Sharing! with { LocalAccountModel = new(1) }
+            }).Action != Repair.CloseGuestSessions
+            && Diagnose.Elevated(Repair.CloseGuestSessions) && GuestSessions.Apply(new("fixture.invalid", "Printer")) == 87
+            && guestSummary.Checks.Any(check => check.State == CheckState.Fail && check.Label.Contains("Guest", StringComparison.Ordinal))
+            && !QuickRepair.SummaryText(guestSummary, []).Contains("Who should do it", StringComparison.Ordinal) == guestSummary.Healthy);
+        Check("Sign-in suggests a saved account or only the host part, never a fixed account name",
+            HostSignIn.SuggestedAccount(new("KUMPUNI-NO-SAVED-HOST.example", "Printer")) == @"KUMPUNI-NO-SAVED-HOST\"
+            && HostSignIn.SuggestedAccount(new("10.0.0.5", "Printer")) == ""
+            && !HostSignIn.IsAccount(@"KUMPUNI-NO-SAVED-HOST\"));
         RuleCounts allowedRules = new(1, 0, 0);
         var disabledPrintRules = new FirewallRules("LocalRules", 5, 2, allowedRules, allowedRules, new(0, 0, 1),
             new(0, 0, 0), new(0, 0, 0), null, null);

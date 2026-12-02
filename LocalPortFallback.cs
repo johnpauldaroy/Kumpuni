@@ -63,17 +63,17 @@ internal static class LocalPortFallback
                     + "otherwise the host receives its jobs as Guest.", Code: CredentialMissing);
         }
 
-        QueueProbe host = await Task.Run(() => NativePrinting.ReadQueue(target.Path, live: true));
-        if (host.Details?.Driver is not string driver)
-            return new("Windows did not return the driver name of the host queue. No local queue was created.",
-                Code: host.OpenError != 0 ? host.OpenError : host.DetailsError != 0 ? host.DetailsError : 13);
+        QueueProbe? host = await Bounded(() => NativePrinting.ReadQueue(target.Path, live: true), TimeSpan.FromSeconds(30));
+        if (host?.Details?.Driver is not string driver)
+            return new("Windows did not return the driver name of the host queue in time. No local queue was created.",
+                Code: host is null ? 1460 : host.OpenError != 0 ? host.OpenError : host.DetailsError != 0 ? host.DetailsError : 13);
 
-        int? guestJobsBefore = await Task.Run(() => NativePrinting.CountGuestJobs(target.Path));
+        int? guestJobsBefore = await Bounded(() => NativePrinting.CountGuestJobs(target.Path), TimeSpan.FromSeconds(15));
         int code = await Worker.RunTechnicianActionAsync(TechnicianAction.CreateLocalPortQueue, [target.Path, driver]);
         if (code != 0)
             return DescribeFailure(code, driver);
 
-        string? queue = await Task.Run(() => NativePrinting.FindLocalPortQueue(target.Path));
+        string? queue = await Bounded(() => NativePrinting.FindLocalPortQueue(target.Path), TimeSpan.FromSeconds(15));
         if (queue is null)
             return new("Windows did not list a local queue for this share after setup.", Code: 1801);
 
@@ -86,7 +86,7 @@ internal static class LocalPortFallback
         for (int attempt = 0; guestJobsBefore is int before && attempt < 6; attempt++)
         {
             await Task.Delay(1000);
-            if (await Task.Run(() => NativePrinting.CountGuestJobs(target.Path)) is int after && after > before)
+            if (await Bounded(() => NativePrinting.CountGuestJobs(target.Path), TimeSpan.FromSeconds(10)) is int after && after > before)
                 return new($"The local queue \"{queue}\" sent the test page, but the host received it as Guest. "
                     + "Sign out of Windows and back in, or restart this PC, so Windows drops the earlier guest session, then print again. "
                     + "If it still arrives as Guest, the host does not accept the saved account.", Code: 1326, JobState: "Received by the host as Guest");
@@ -96,8 +96,17 @@ internal static class LocalPortFallback
             + "Check the printer, then print from this queue.", Verified: true, JobState: test.JobState);
     }
 
+    // Runs a Windows print call with a time limit; null when it did not return in time.
+    private static async Task<T?> Bounded<T>(Func<T?> read, TimeSpan limit)
+    {
+        try { return await Task.Run(read).WaitAsync(limit); }
+        catch (TimeoutException) { return default; }
+    }
+
     private static ActionResult DescribeFailure(int code, string driver) => code switch
     {
+        1460 => new("Windows did not finish creating the local queue in time. If an administrator prompt is open on the PC, "
+            + "answer it there (remote tools may not show it), then run the check again.", Code: code),
         1223 => new("Administrator approval was cancelled. No local queue was created.", Code: code),
         DriverMissing => new($"The driver \"{driver}\" is not installed on this PC for its architecture. "
             + "Install it from the manufacturer or with Stage approved driver, then retry.", Code: code),
@@ -111,16 +120,39 @@ internal static class LocalPortFallback
     internal static string ShortHost(string host) =>
         System.Net.IPAddress.TryParse(host, out _) ? host : host.Split('.')[0];
 
-    internal static bool HasSavedCredential(string host)
+    internal static bool HasSavedCredential(string host) => SavedAccount(host, out bool found) is not null || found;
+
+    internal static string? SavedAccount(string host) => SavedAccount(host, out _);
+
+    // Reads the user name of the Windows credential saved for the host. The password is never read.
+    private static string? SavedAccount(string host, out bool found)
     {
+        found = false;
         foreach (string name in new[] { host, ShortHost(host) }.Distinct(StringComparer.OrdinalIgnoreCase))
         {
             if (!CredReadW(name, 2, 0, out IntPtr credential)) // CRED_TYPE_DOMAIN_PASSWORD, as written by cmdkey /add.
                 continue;
-            CredFree(credential);
-            return true;
+            try
+            {
+                found = true;
+                IntPtr user = Marshal.PtrToStructure<Credential>(credential).UserName;
+                return user == IntPtr.Zero ? null : Marshal.PtrToStringUni(user);
+            }
+            finally { CredFree(credential); }
         }
-        return false;
+        return null;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Credential
+    {
+        public uint Flags, Type;
+        public IntPtr TargetName, Comment;
+        public long LastWritten;
+        public uint CredentialBlobSize;
+        public IntPtr CredentialBlob;
+        public uint Persist, AttributeCount;
+        public IntPtr Attributes, TargetAlias, UserName;
     }
 
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]

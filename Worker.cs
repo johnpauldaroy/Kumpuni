@@ -15,6 +15,8 @@ internal static class Worker
 {
     private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan NetworkTimeout = TimeSpan.FromSeconds(3);
+    internal static readonly TimeSpan ActionTimeout = TimeSpan.FromMinutes(3);
+    internal static readonly TimeSpan ApprovalTimeout = TimeSpan.FromMinutes(5);
 
     public static async Task<WorkerReply?> RunAsync(string command, string? argument = null, Repair? repair = null,
         bool printJob = false)
@@ -33,15 +35,19 @@ internal static class Worker
 
         Task<string> output = process.StandardOutput.ReadToEndAsync();
         using var timeout = new CancellationTokenSource();
-        if (repair is null && !printJob)
-            timeout.CancelAfter(ReadTimeout);
+        bool changesWindows = repair is not null || printJob;
+        timeout.CancelAfter(changesWindows ? ActionTimeout : ReadTimeout);
 
         try { await process.WaitForExitAsync(timeout.Token); }
         catch (OperationCanceledException)
         {
             try { process.Kill(entireProcessTree: true); }
             catch (InvalidOperationException) { }
-            return null;
+            // A Windows print call that never returns must not leave the app checking forever.
+            return changesWindows
+                ? new WorkerReply(Action: new("Windows did not finish this step within 3 minutes, so Kumpuni stopped waiting. "
+                    + "Check for a Windows prompt behind other windows and for stuck jobs on the print host, then run the check again.", Code: 1460))
+                : null;
         }
 
         string json = await output;
@@ -51,7 +57,7 @@ internal static class Worker
     public static async Task<ActionResult> RunElevatedRepairAsync(Target target, Repair action)
     {
         bool networkAction = action is Repair.EnableSmbClient or Repair.EnableSmbServer or Repair.SecureHostSharing or Repair.RestoreTcpPrintRpc;
-        bool hostAction = action is Repair.StartHostSpooler or Repair.StartLanmanServer or Repair.RestoreRpcPrivacy;
+        bool hostAction = action is Repair.StartHostSpooler or Repair.StartLanmanServer or Repair.RestoreRpcPrivacy or Repair.CloseGuestSessions;
         ProcessStartInfo info = StartInfo(networkAction ? "--network-repair" : hostAction ? "--host-repair" : "--start-spooler");
         if (hostAction || networkAction)
         {
@@ -72,10 +78,10 @@ internal static class Worker
         info.Verb = "runas";
         try
         {
-            using var process = Process.Start(info);
+            using Process? process = await Task.Run(() => Process.Start(info)).WaitAsync(ApprovalTimeout);
             if (process is null)
                 return new("Windows did not start the elevated helper.");
-            await process.WaitForExitAsync();
+            await process.WaitForExitAsync().WaitAsync(ActionTimeout);
             if (action == Repair.SecureHostSharing)
             {
                 if (process.ExitCode == 50)
@@ -85,6 +91,14 @@ internal static class Worker
             }
             if (action == Repair.RestoreTcpPrintRpc)
                 return RpcTransportRepair.DescribeResult(process.ExitCode);
+            if (action == Repair.CloseGuestSessions)
+                return process.ExitCode switch
+                {
+                    0 => new("Windows closed the Guest connections and the Guest jobs on this printer are gone.", Verified: true),
+                    GuestSessions.GuestJobsRemain => new("Guest connections are closed, but some Guest jobs are still in the queue and other users' jobs are waiting. "
+                        + "Restart the Print Spooler on this PC when nobody is printing.", Code: process.ExitCode),
+                    _ => new("Windows did not confirm that the Guest connections were closed.", Code: process.ExitCode)
+                };
             if (networkAction && process.ExitCode == Connectivity.NetworkRepairRolledBack)
                 return new($"Windows could not complete the change to {subject}. Kumpuni verified that the changed settings were restored.",
                     Code: process.ExitCode);
@@ -104,6 +118,11 @@ internal static class Worker
         catch (Win32Exception error) when (error.NativeErrorCode == 1223)
         {
             return new("Elevation was cancelled. The requested elevated action was not applied.", Code: error.NativeErrorCode);
+        }
+        catch (TimeoutException)
+        {
+            return new($"Windows did not finish the change to {subject} in time. If an administrator prompt is open on the PC, "
+                + "answer it there (remote tools may not show it), then run the check again.", Code: 1460);
         }
     }
 
@@ -317,12 +336,14 @@ internal static class Worker
             info.ArgumentList.Add(argument);
         try
         {
-            using Process? process = Process.Start(info);
+            // Starting with runas waits for the UAC answer, which remote tools may not display. Never block the UI on it.
+            using Process? process = await Task.Run(() => Process.Start(info)).WaitAsync(ApprovalTimeout);
             if (process is null)
                 return 13;
-            await process.WaitForExitAsync();
+            await process.WaitForExitAsync().WaitAsync(ActionTimeout);
             return process.ExitCode;
         }
+        catch (TimeoutException) { return 1460; }
         catch (Win32Exception exception) { return exception.NativeErrorCode; }
         catch (InvalidOperationException) { return 13; }
     }

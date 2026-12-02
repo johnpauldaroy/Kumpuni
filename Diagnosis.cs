@@ -6,7 +6,7 @@ namespace Kumpuni;
 
 internal enum TaskKind { Connect, Default, Print }
 internal enum Repair { None, Connect, Reconnect, SetDefault, TestPage, StartSpooler, StartHostSpooler, StartLanmanServer, RestoreRpcPrivacy, SignInToHost,
-    EnableSmbClient, EnableSmbServer, SecureHostSharing, RestoreTcpPrintRpc, LocalPortQueue }
+    EnableSmbClient, EnableSmbServer, SecureHostSharing, RestoreTcpPrintRpc, LocalPortQueue, CloseGuestSessions }
 
 internal sealed record Target(string Host, string Share)
 {
@@ -87,7 +87,8 @@ internal static class Diagnose
     internal const int SecureSmbBuild = 26100;
     internal const int PrintRpcSecurityError = 1825;
     internal static bool Elevated(Repair action) => action is Repair.StartSpooler or Repair.StartHostSpooler or Repair.StartLanmanServer
-        or Repair.RestoreRpcPrivacy or Repair.EnableSmbClient or Repair.EnableSmbServer or Repair.SecureHostSharing or Repair.RestoreTcpPrintRpc;
+        or Repair.RestoreRpcPrivacy or Repair.EnableSmbClient or Repair.EnableSmbServer or Repair.SecureHostSharing or Repair.RestoreTcpPrintRpc
+        or Repair.CloseGuestSessions;
     internal const uint QueuePendingDeletion = 0x4;
     internal const uint QueueNeedsAttention = 0x1 | 0x2 | QueuePendingDeletion | 0x8 | 0x10 | 0x40 | 0x80 | 0x1000 | 0x100000;
 
@@ -155,6 +156,8 @@ internal static class Diagnose
             if (report.Advanced?.Queue?.Permissions is { Error: 0, Dacl: "Empty" })
                 return new("The queue has an empty discretionary access list.", "Print host administrator",
                     "Grant Print only to approved groups through the queue's Security tab, then test from the affected Windows session.");
+            if (report.Advanced?.Queue?.Jobs is { Error: 0, GuestOwned: > 0 } guestJobs && host.LocalAccountModel is not { Value: 1, Error: 0 })
+                return GuestSessions.Finding(guestJobs.GuestOwned);
             if (report.Advanced?.Queue?.Jobs is { Error: 0, Blocked: > 0 })
                 return new("Windows reports blocked jobs in the selected queue.", "Print host administrator",
                     "Inspect the printer and selected jobs in Windows before retrying or clearing a job.");

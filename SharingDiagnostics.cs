@@ -20,7 +20,8 @@ internal sealed record FirewallRules(string Store, int ActiveStoreError, int Pro
 }
 internal sealed record SpoolStorage(string Source, int FolderError, ulong? FreeBytes, ulong? TotalBytes, int VolumeError);
 internal sealed record QueuePermissions(int Error, string? Dacl, uint? AceCount, int ManageError);
-internal sealed record QueueJobs(int Error, int Sampled, int Blocked, int Paused, int Printing, bool SampleLimitReached);
+internal sealed record QueueJobs(int Error, int Sampled, int Blocked, int Paused, int Printing, bool SampleLimitReached,
+    int GuestOwned = 0);
 internal sealed record QueueAdministration(QueuePermissions Permissions, QueueJobs Jobs, uint? Status = null);
 internal sealed record DriverReadiness(int InventoryError, int? MatchingDriverCount, uint? DriverModel, string? Version);
 internal sealed record PrintFrameworkFile(string Name, string? Version, int Error);

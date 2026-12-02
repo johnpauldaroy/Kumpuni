@@ -183,6 +183,8 @@ internal static partial class NativePrinting
             return StartAutomaticService("Spooler");
         if (action == Repair.RestoreRpcPrivacy)
             return SharingSettings.RestorePrivacy(target);
+        if (action == Repair.CloseGuestSessions)
+            return GuestSessions.Apply(target);
         if (action == Repair.StartLanmanServer)
         {
             if (SharingSettings.CheckLocalShare(target).Present == true && SharingSettings.ReadNamedPipesConfiguration())

@@ -85,6 +85,10 @@ internal static class QuickRepair
                 return AttemptAsync(() => RpcTransportRepair.ConfirmAsync(target, Form.ActiveForm));
             if (action == Repair.LocalPortQueue)
                 return AttemptAsync(() => LocalPortFallback.ApplyAsync(target, Form.ActiveForm));
+            if (action == Repair.CloseGuestSessions && MessageBox.Show(Form.ActiveForm,
+                "Close Guest connections to this PC and cancel the stuck Guest jobs on this printer? Files those clients opened as Guest are closed.",
+                MainForm.ActionLabel(action), MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK)
+                return Task.FromResult(new ActionResult("Closing Guest connections was cancelled.", Code: 1223));
             if (action == Repair.SecureHostSharing && MessageBox.Show(Form.ActiveForm,
                 "Enable the required Private printer sharing rules and firewall on this host? Kumpuni switches a Public network to Private if needed. "
                 + "Continue only on a network you trust.", MainForm.ActionLabel(action), MessageBoxButtons.OKCancel,
@@ -302,7 +306,9 @@ internal static class QuickRepair
         var text = new System.Text.StringBuilder()
             .AppendLine(summary.Healthy ? "✔ RESULT: WORKING" : "✘ RESULT: NEEDS ATTENTION")
             .AppendLine(summary.Headline).AppendLine()
-            .AppendLine("WHAT TO DO").AppendLine(summary.NextStep).AppendLine($"Who should do it: {summary.Owner}");
+            .AppendLine("WHAT TO DO").AppendLine(summary.NextStep);
+        if (!summary.Healthy)
+            text.AppendLine($"Who should do it: {summary.Owner}");
         if (steps.Length > 0)
         {
             text.AppendLine().AppendLine("WHAT KUMPUNI DID");

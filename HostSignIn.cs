@@ -62,8 +62,9 @@ internal static class HostSignIn
         };
     }
 
-    internal static string SuggestedAccount(Target target) => IPAddress.TryParse(target.Host, out _)
-        ? "" : $@"{target.Host.Split('.')[0]}\{PrintingAccount.Name}";
+    // Prefer the account this Windows user already saved for the host. Otherwise prefill only the host part.
+    internal static string SuggestedAccount(Target target) => LocalPortFallback.SavedAccount(target.Host)
+        ?? (IPAddress.TryParse(target.Host, out _) ? "" : $@"{target.Host.Split('.')[0]}\");
 
     internal static bool IsAccount(string input) =>
         input.Trim() is { Length: > 0 and <= 256 } value
@@ -93,15 +94,43 @@ internal static class HostSignIn
             using Process? process = Process.Start(CredentialPrompt(target, account));
             if (process is null)
                 return new("Windows could not open the credential prompt.");
-            await process.WaitForExitAsync();
-            return process.ExitCode == 0
-                ? new("Windows saved the credential. Kumpuni checks print RPC and the queue from this Windows session.", Verified: true)
-                : new("Windows did not confirm that it saved the credential.", Code: process.ExitCode);
+            using var timeout = new CancellationTokenSource(PasswordTimeout);
+            try { await process.WaitForExitAsync(timeout.Token); }
+            catch (OperationCanceledException)
+            {
+                try { process.Kill(); } catch (InvalidOperationException) { }
+                return new("The Windows password window was not answered within 5 minutes. It may be behind another window. Run the check again.",
+                    Code: 1460);
+            }
+            if (process.ExitCode != 0)
+                return new("Windows did not confirm that it saved the credential.", Code: process.ExitCode);
+
+            // An open Guest connection keeps being used until it is replaced, so reconnect with the saved account.
+            int session = await Task.Run(() => RefreshSession(target)).WaitAsync(TimeSpan.FromSeconds(30)).ContinueWith(task =>
+                task.IsCompletedSuccessfully ? task.Result : 1460);
+            return session switch
+            {
+                0 => new("Windows saved the credential and reconnected to the host with it. Kumpuni checks print RPC and the queue again.", Verified: true),
+                1219 => new("Windows saved the credential, but another connection to this host still uses a different account (1219). "
+                    + "Sign out of Windows and back in so the saved account is used, then run the check again.", Verified: true),
+                _ => new("Windows saved the credential. Kumpuni checks print RPC and the queue from this Windows session.", Verified: true)
+            };
         }
         catch (Win32Exception error)
         {
             return new("Windows could not open the credential prompt.", Code: error.NativeErrorCode);
         }
+    }
+
+    private static readonly TimeSpan PasswordTimeout = TimeSpan.FromMinutes(5);
+
+    // Drops this user's IPC$ connection to the host and opens a new one with the saved Windows credential.
+    // Returns 0 on success; 1219 when another connection to the host still uses different credentials.
+    internal static int RefreshSession(Target target)
+    {
+        string ipc = $@"\\{target.Host}\IPC$";
+        WNetCancelConnection2W(ipc, 0, true);
+        return WNetAddConnection2W(new NetResource { RemoteName = ipc }, null, null, ConnectTemporary);
     }
 
     public static ActionResult SignIn(Target target, IntPtr owner)
@@ -156,6 +185,12 @@ internal static class HostSignIn
 
     [DllImport("mpr.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern int WNetAddConnection3W(IntPtr owner, NetResource resource, string? password, string? userName, int flags);
+
+    [DllImport("mpr.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int WNetAddConnection2W(NetResource resource, string? password, string? userName, int flags);
+
+    [DllImport("mpr.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int WNetCancelConnection2W(string name, int flags, bool force);
 
     [DllImport("mpr.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern int WNetGetLastErrorW(out int error, StringBuilder description, int descriptionLength,

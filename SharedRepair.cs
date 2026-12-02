@@ -242,6 +242,8 @@ internal static class SharedRepair
                 { SharedQueuePresent: true } when Diagnose.Choose(task, target, report, reported).Action == Repair.SecureHostSharing
                     => Repair.SecureHostSharing,
                 { SharedQueuePresent: true, Privacy: { Value: 0, Error: 0 } } when restorePrivacy => Repair.RestoreRpcPrivacy,
+                { SharedQueuePresent: true } when Diagnose.Choose(task, target, report, reported).Action == Repair.CloseGuestSessions
+                    => Repair.CloseGuestSessions,
                 _ => Repair.None
             };
         }
@@ -286,6 +288,7 @@ internal static class SharedRepair
             }
         },
         Repair.LocalPortQueue => report.LocalPortQueue is not null,
+        Repair.CloseGuestSessions => report.Advanced?.Queue?.Jobs is { Error: 0 } jobs ? jobs.GuestOwned == 0 : null,
         Repair.Connect or Repair.Reconnect => report.Inventory is { InventoryError: 0 } inventory
             ? inventory.Connections.Any(connection => Diagnose.Same(connection, target.Path)) : null,
         Repair.SetDefault => report.Inventory is { DefaultError: 0 } defaults ? Diagnose.Same(defaults.Default, target.Path) : null,

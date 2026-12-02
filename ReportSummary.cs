@@ -91,7 +91,11 @@ internal sealed record ReportSummary(bool Healthy, string Headline, string NextS
         if (report.Advanced?.Spool is SpoolStorage spool && spool.FreeBytes is ulong free)
             lines.Add(From(free > 0, "The spool disk has free space", "Print jobs cannot be stored."));
         if (report.Advanced?.Queue?.Jobs is { Error: 0 } jobs)
+        {
+            lines.Add(From(jobs.GuestOwned == 0, "No jobs on this printer came from a Guest sign-in",
+                $"{jobs.GuestOwned} Guest job(s) will stall. Close the Guest connections, then save a host account on those clients."));
             lines.Add(From(jobs.Blocked == 0, "No print jobs are stuck in this queue", $"{jobs.Blocked} job(s) need attention."));
+        }
         return lines.ToArray();
     }
 

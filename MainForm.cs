@@ -456,6 +456,7 @@ internal sealed class MainForm : Form
         string scope = localHost
             ? "Kumpuni can start an eligible stopped Print Spooler or Server service and turn on File and Printer Sharing for the active adapters. "
                 + "On a single active network it can enable Private printing rules and the firewall, then set that network to Private if needed. "
+                + "It can close Guest connections and cancel stuck Guest jobs on this printer. "
                 + "Continue only on a network you trust. Windows may ask for administrator approval."
             : "Kumpuni can start the local Print Spooler, turn on Client for Microsoft Networks, connect or reconnect this printer as the current user, and verify the result. "
                 + "Windows may ask you to sign in to the print host. Continue if you trust this print host.";
@@ -525,6 +526,8 @@ internal sealed class MainForm : Form
             Repair.EnableSmbServer => "Turn on File and Printer Sharing for Microsoft Networks for the active network adapters on this print host? Windows asks for administrator approval.",
             Repair.SecureHostSharing => "Enable the required Private printing rules and firewall, then set the active network to Private if needed? "
                 + "Only continue on a network you trust, such as your office or home network. Windows asks for administrator approval.",
+            Repair.CloseGuestSessions => "Close every Guest connection to this PC and cancel the Guest jobs on this printer? Files those clients opened as Guest are closed. "
+                + "Kumpuni restarts the Print Spooler only if every remaining job on this PC is a stuck Guest job. Windows asks for administrator approval.",
             Repair.SignInToHost => "Sign in to this print host through Windows and reconnect if needed? Use an account that has Print permission. "
                 + "You can save the credential for other Windows apps. Windows handles the password.",
             _ => "Apply this repair?"
@@ -656,7 +659,9 @@ internal sealed class MainForm : Form
         ReportSummary summary = ReportSummary.Build(target, report, decision);
         output.AppendLine(summary.Healthy ? "✔ RESULT: WORKING" : "✘ RESULT: NEEDS ATTENTION")
             .AppendLine(summary.Headline).AppendLine()
-            .AppendLine("WHAT TO DO").AppendLine(summary.NextStep).AppendLine($"Who should do it: {summary.Owner}");
+            .AppendLine("WHAT TO DO").AppendLine(summary.NextStep);
+        if (!summary.Healthy)
+            output.AppendLine($"Who should do it: {summary.Owner}");
         if (_run is SharedRepairRun run)
         {
             output.AppendLine().AppendLine("WHAT KUMPUNI DID").AppendLine(run.Summary);
@@ -1042,6 +1047,7 @@ internal sealed class MainForm : Form
         Repair.EnableSmbServer => "Turn on File and Printer Sharing",
         Repair.SecureHostSharing => "Repair Private printer sharing",
         Repair.LocalPortQueue => "Create local print queue",
+        Repair.CloseGuestSessions => "Close Guest connections",
         _ => "Apply repair"
     };
 

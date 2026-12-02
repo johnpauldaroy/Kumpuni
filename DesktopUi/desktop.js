@@ -152,7 +152,7 @@ function renderSummary(summary, steps) {
   const owner = document.createElement('p');
   owner.className = 'owner';
   owner.textContent = 'Who should do it: ' + summary.owner;
-  panel.append(result, ...section('What to do', [next, owner]));
+  panel.append(result, ...section('What to do', summary.healthy ? [next] : [next, owner]));
 
   if (steps.length) {
     const actions = document.createElement('ul');
