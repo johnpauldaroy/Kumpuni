@@ -208,7 +208,7 @@ internal static class SharedRepair
     private static object RedactedEvidence(Target target, Report report) => new
     {
         report.Machine, report.Network, report.Queue, report.Events, report.EventsAvailable, report.UnavailableReason,
-        report.Policy, report.Sharing, report.Advanced, report.CachedQueue, report.Connectivity,
+        report.Policy, report.Sharing, report.Advanced, report.CachedQueue, report.Connectivity, report.LiveQueueFailure,
         Inventory = report.Inventory is not Inventory inventory ? null : new
         {
             inventory.InventoryError, inventory.DefaultError, inventory.SpoolerState, inventory.SpoolerError, inventory.AutomaticStart,
@@ -224,7 +224,8 @@ internal static class SharedRepair
         Repair next;
         if (report.Sharing is { LocalHost: true } host)
         {
-            if (host.RemoteSpooler is not { Value: null or 1, Error: 0 })
+            if (host.RemoteSpooler is not { Value: null or 1, Error: 0 }
+                || ((report.Advanced?.Queue?.Status ?? 0) & Diagnose.QueuePendingDeletion) != 0)
                 return Repair.None;
             next = host switch
             {
@@ -263,7 +264,8 @@ internal static class SharedRepair
         Repair.EnableSmbClient => report.Connectivity?.Health is null ? null : !report.Connectivity.ClientBindingOff,
         Repair.EnableSmbServer => report.Connectivity?.Health is null ? null : !report.Connectivity.ServerBindingOff,
         Repair.SecureHostSharing => report.Connectivity?.Health is null || report.Sharing?.Firewall is not FirewallReading firewall
-            ? null : report.Connectivity.Health.Categories is ["Private"] && firewall.ActiveProfiles == 2 && (firewall.EnabledLocally & 2) != 0,
+            ? null : report.Connectivity.Health.Categories is ["Private"] && firewall.ActiveProfiles == 2
+                && (firewall.EnabledLocally & 2) != 0 && report.Advanced?.FirewallRules?.PrivatePrintRuleDisabled() != true,
         Repair.RestoreTcpPrintRpc => report.Policy is PrintPolicy policy && report.Inventory?.SpoolerState is uint state
             ? policy.RpcTransport is null or "TCP" && state == 4 : null,
         Repair.SignInToHost => report.Queue?.Code switch

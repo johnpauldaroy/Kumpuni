@@ -33,6 +33,8 @@ internal static partial class NativePrinting
         if (probe.Code != 0 || probe.DetailsError != 0)
             return new("The live queue could not be verified. No connection was changed.",
                 Code: probe.Code != 0 ? probe.Code : probe.DetailsError);
+        if (((probe.QueueStatus ?? 0) & Diagnose.QueuePendingDeletion) != 0)
+            return new("Windows marked the queue for deletion. Check the queue on the print host.");
 
         (string[] current, int error) = Connections();
         if (error != 0)
@@ -62,6 +64,8 @@ internal static partial class NativePrinting
         Observation local = Inspect(target.Path, live: false);
         if (live.Code != 0 || local.Code != 0 || live.Jobs != 0 || local.Jobs != 0)
             return new("Both queue checks must show zero jobs before reconnecting. No connection was changed.");
+        if ((((live.QueueStatus ?? 0) | (local.QueueStatus ?? 0)) & Diagnose.QueuePendingDeletion) != 0)
+            return new("Windows marked the queue for deletion. Check the queue on the print host.");
 
         if (!DeletePrinterConnectionW(target.Path))
             return new("Windows could not remove the selected connection.", Code: LastError());

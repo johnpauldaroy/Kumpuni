@@ -36,6 +36,8 @@ internal static class Connectivity
 {
     private static readonly TimeSpan CheckTimeout = TimeSpan.FromSeconds(8);
     private const int SessionTimedOut = 1460;
+    internal const int NetworkRepairRolledBack = 20001;
+    internal const int NetworkRepairRollbackIncomplete = 20002;
     internal const int GuestSigningRequired = unchecked((int)0xC05D0003);
     internal const int GuestEncryptionRequired = unchecked((int)0xC05D0004);
     internal const int NoSigningAlgorithm = unchecked((int)0xC05D0002);
@@ -226,43 +228,134 @@ internal static class Connectivity
         };
         if (script is null)
             return 5;
-        (string? output, int error) = PowerShellJson.RunAsync(script, TimeSpan.FromSeconds(30)).GetAwaiter().GetResult();
-        return error != 0 ? error : output?.Trim() == "\"ok\"" ? 0 : 13;
+        ActionResult outcome = Worker.WithPrintLock(() =>
+        {
+            (string? output, int error) = PowerShellJson.RunAsync(script, TimeSpan.FromSeconds(45)).GetAwaiter().GetResult();
+            return new("Network repair completed.", Code: error != 0 ? error : output?.Trim() == "\"ok\"" ? 0 : 13);
+        });
+        return outcome.Code ?? 170;
     }
 
     private static string BindingScript(string component) => $$"""
         $ErrorActionPreference = 'Stop'
         $up = @(Get-NetAdapter | Where-Object Status -eq 'Up' | ForEach-Object Name)
-        Get-NetAdapterBinding -ComponentID '{{component}}' | Where-Object { $_.Name -in $up -and -not $_.Enabled } |
-            ForEach-Object { Enable-NetAdapterBinding -Name $_.Name -ComponentID '{{component}}' }
-        $off = @(Get-NetAdapterBinding -ComponentID '{{component}}' | Where-Object { $_.Name -in $up -and -not $_.Enabled })
-        if ($off.Count -eq 0) { 'ok' | ConvertTo-Json } else { exit 13 }
+        $original = @(Get-NetAdapterBinding -ComponentID '{{component}}' | Where-Object { $_.Name -in $up })
+        if ($original.Count -eq 0) { exit 13 }
+        $attempted = @()
+        try {
+            foreach ($binding in @($original | Where-Object { -not $_.Enabled })) {
+                $attempted += $binding
+                Enable-NetAdapterBinding -InputObject $binding
+            }
+            $after = @(Get-NetAdapterBinding -ComponentID '{{component}}' | Where-Object { $_.Name -in $up -and $_.Enabled })
+            if ($after.Count -ne $original.Count -or (Compare-Object $original $after -Property Name,InterfaceDescription)) {
+                throw 'Windows did not verify the adapter bindings.'
+            }
+            'ok' | ConvertTo-Json
+        } catch {
+            if ($attempted.Count -eq 0) { exit 13 }
+            $restored = $true
+            foreach ($binding in $attempted) {
+                try {
+                    $match = @(Get-NetAdapterBinding -ComponentID '{{component}}' | Where-Object {
+                        $_.Name -eq $binding.Name -and $_.InterfaceDescription -eq $binding.InterfaceDescription })
+                    if ($match.Count -ne 1) { throw 'Binding identity changed.' }
+                    if ($match[0].Enabled) { Disable-NetAdapterBinding -InputObject $match[0] }
+                    $check = @(Get-NetAdapterBinding -ComponentID '{{component}}' | Where-Object {
+                        $_.Name -eq $binding.Name -and $_.InterfaceDescription -eq $binding.InterfaceDescription })
+                    if ($check.Count -ne 1 -or $check[0].Enabled) { $restored = $false }
+                } catch { $restored = $false }
+            }
+            if ($restored) { exit {{NetworkRepairRolledBack}} }
+            exit {{NetworkRepairRollbackIncomplete}}
+        }
         """;
 
     // Prepare and verify Private sharing before changing the selected network category.
-    private const string SecureSharingScript = """
+    private static readonly string SecureSharingScript = $$"""
         $ErrorActionPreference = 'Stop'
         $profiles = @(Get-NetConnectionProfile)
         if ($profiles.Count -ne 1 -or [string]$profiles[0].NetworkCategory -notin 'Private','Public') { exit 50 }
         $profile = $profiles[0]
+        $category = [string]$profile.NetworkCategory
         $names = @('FPS-SMB-In-TCP','FPS-RPCSS-In-TCP','FPS-SpoolSvc-In-TCP')
         $rules = @(Get-NetFirewallRule -PolicyStore PersistentStore -Group '@FirewallAPI.dll,-28502' | Where-Object {
             $_.Name -in $names -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' -and
             ([int]$_.Profile -eq 0 -or ([int]$_.Profile -band 2) -ne 0) })
         if ($rules.Count -ne $names.Count) { exit 13 }
-        $rules | Where-Object Enabled -ne 'True' | Set-NetFirewallRule -Profile Private -Enabled True
-        $allowed = @(Get-NetFirewallRule -PolicyStore ActiveStore -Name $names | Where-Object {
-            $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' -and $_.Enabled -eq 'True' -and
-            ([int]$_.Profile -eq 0 -or ([int]$_.Profile -band 2) -ne 0) } | Select-Object -ExpandProperty Name -Unique)
-        if ($allowed.Count -ne $names.Count) { exit 1260 }
-        Set-NetFirewallProfile -Profile Private -Enabled True
-        if ((Get-NetFirewallProfile -PolicyStore ActiveStore -Profile Private).Enabled -ne 'True') { exit 1260 }
-        if ($profile.NetworkCategory -eq 'Public') {
-            Set-NetConnectionProfile -InputObject $profile -NetworkCategory Private
+        $firewall = [string](Get-NetFirewallProfile -PolicyStore PersistentStore -Name Private).Enabled
+        if ($firewall -notin 'False','True','NotConfigured') { exit 13 }
+        $changedRules = @()
+        $changedFirewall = $false
+        $changedCategory = $false
+        $failure = 13
+        function Get-SameProfile {
+            $current = @(Get-NetConnectionProfile)
+            if ($current.Count -ne 1 -or $current[0].InterfaceIndex -ne $profile.InterfaceIndex -or
+                $current[0].Name -ne $profile.Name -or $current[0].InterfaceAlias -ne $profile.InterfaceAlias) {
+                throw 'The active network changed.'
+            }
+            $current[0]
         }
-        $after = @(Get-NetConnectionProfile)
-        if ($after.Count -eq 1 -and $after[0].InterfaceIndex -eq $profile.InterfaceIndex -and
-            $after[0].NetworkCategory -eq 'Private') { 'ok' | ConvertTo-Json } else { exit 13 }
+        try {
+            foreach ($rule in @($rules | Where-Object Enabled -eq 'False')) {
+                $changedRules += $rule
+                Set-NetFirewallRule -InputObject $rule -Profile Private -Enabled True
+            }
+            $failure = 1260
+            $allowed = @(Get-NetFirewallRule -PolicyStore ActiveStore -Name $names | Where-Object {
+                $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' -and $_.Enabled -eq 'True' -and
+                ([int]$_.Profile -eq 0 -or ([int]$_.Profile -band 2) -ne 0) } | Select-Object -ExpandProperty Name -Unique)
+            if ($allowed.Count -ne $names.Count) { throw 'The effective policy does not allow the required rules.' }
+            if ($firewall -ne 'True') {
+                $changedFirewall = $true
+                Set-NetFirewallProfile -PolicyStore PersistentStore -Name Private -Enabled True
+            }
+            $effectiveFirewall = Get-NetFirewallProfile -PolicyStore ActiveStore -Name Private
+            if ($effectiveFirewall.Enabled -ne 'True' -or $effectiveFirewall.AllowInboundRules -eq 'False') {
+                throw 'Windows did not enable the effective Private firewall.'
+            }
+            $failure = 13
+            $current = Get-SameProfile
+            if ($current.NetworkCategory -ne $category) { throw 'The network category changed before repair.' }
+            if ($category -eq 'Public') {
+                $changedCategory = $true
+                Set-NetConnectionProfile -InputObject $current -NetworkCategory Private
+            }
+            if ((Get-SameProfile).NetworkCategory -ne 'Private') { throw 'Windows did not set the network to Private.' }
+            'ok' | ConvertTo-Json
+        } catch {
+            if (-not $changedCategory -and -not $changedFirewall -and $changedRules.Count -eq 0) { exit $failure }
+            $restored = $true
+            if ($changedCategory) {
+                try {
+                    $current = Get-SameProfile
+                    if ($current.NetworkCategory -eq 'Private') { Set-NetConnectionProfile -InputObject $current -NetworkCategory $category }
+                    if ((Get-SameProfile).NetworkCategory -ne $category) { $restored = $false }
+                } catch { $restored = $false }
+            }
+            if ($changedFirewall -and $restored) {
+                try {
+                    $current = [string](Get-NetFirewallProfile -PolicyStore PersistentStore -Name Private).Enabled
+                    if ($current -eq 'True') { Set-NetFirewallProfile -PolicyStore PersistentStore -Name Private -Enabled $firewall }
+                    if ([string](Get-NetFirewallProfile -PolicyStore PersistentStore -Name Private).Enabled -ne $firewall) {
+                        $restored = $false
+                    }
+                } catch { $restored = $false }
+            }
+            foreach ($rule in $changedRules) {
+                try {
+                    $current = Get-NetFirewallRule -PolicyStore PersistentStore -Name $rule.Name
+                    if ($current.Enabled -eq 'True' -and [int]$current.Profile -eq 2) {
+                        Set-NetFirewallRule -InputObject $current -Profile $rule.Profile -Enabled False
+                    }
+                    $check = Get-NetFirewallRule -PolicyStore PersistentStore -Name $rule.Name
+                    if ($check.Enabled -ne 'False' -or [int]$check.Profile -ne [int]$rule.Profile) { $restored = $false }
+                } catch { $restored = $false }
+            }
+            if ($restored) { exit {{NetworkRepairRolledBack}} }
+            exit {{NetworkRepairRollbackIncomplete}}
+        }
         """;
 
     private const string HealthScript = """

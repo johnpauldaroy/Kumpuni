@@ -62,10 +62,20 @@ internal sealed record NetworkEvidence(bool? NameResolved, bool? RpcMapper, bool
 internal sealed record PrintEvent(int Id, DateTime? Time, bool DriverRelated);
 internal sealed record PrintPolicy(bool? ProtectedPrintRequired, bool? DriverInstallationAdminOnly, string? RpcTransport,
     bool? RpcTransportManaged = null, RpcManagementCheck? RpcManagementCheck = null);
+internal sealed record LiveQueueFailure(string? WindowsCall, int Error)
+{
+    public string Describe() => (WindowsCall, Error) switch
+    {
+        (string call, 1460) => $"Live queue probe timed out in {call}.",
+        (null, 1460) => "Live queue probe timed out before Windows reported progress.",
+        (string call, _) => $"Live queue probe did not complete in {call}.",
+        _ => "Live queue probe did not complete."
+    };
+}
 internal sealed record Report(Machine Machine, Inventory? Inventory, NetworkEvidence? Network,
     Observation? Queue, PrintEvent[] Events, bool EventsAvailable, string? UnavailableReason, PrintPolicy? Policy = null,
     SharingEvidence? Sharing = null, AdvancedSharing? Advanced = null, Observation? CachedQueue = null,
-    ConnectivityEvidence? Connectivity = null);
+    ConnectivityEvidence? Connectivity = null, LiveQueueFailure? LiveQueueFailure = null);
 internal sealed record Decision(string Finding, string Owner, string Details, Repair Action = Repair.None);
 internal sealed record ActionResult(string Message, bool Verified = false, int? Code = null, string? JobState = null);
 internal sealed record WorkerReply(Report? Report = null, Inventory? Inventory = null, ActionResult? Action = null,
@@ -77,7 +87,8 @@ internal static class Diagnose
     internal const int PrintRpcSecurityError = 1825;
     internal static bool Elevated(Repair action) => action is Repair.StartSpooler or Repair.StartHostSpooler or Repair.StartLanmanServer
         or Repair.RestoreRpcPrivacy or Repair.EnableSmbClient or Repair.EnableSmbServer or Repair.SecureHostSharing or Repair.RestoreTcpPrintRpc;
-    internal const uint QueueNeedsAttention = 0x1 | 0x2 | 0x8 | 0x10 | 0x40 | 0x80 | 0x1000 | 0x100000;
+    internal const uint QueuePendingDeletion = 0x4;
+    internal const uint QueueNeedsAttention = 0x1 | 0x2 | QueuePendingDeletion | 0x8 | 0x10 | 0x40 | 0x80 | 0x1000 | 0x100000;
 
     public static Decision Choose(TaskKind task, Target target, Report report, uint? reported)
     {
@@ -100,6 +111,8 @@ internal static class Diagnose
             if (host.SharedQueuePresent is null)
                 return new("Windows could not verify the local printer share.", "Print host administrator",
                     "Check the host Spooler and queue inventory.");
+            if (((report.Advanced?.Queue?.Status ?? 0) & QueuePendingDeletion) != 0)
+                return PendingDeletion();
             if (host.Server.State == 1 && SharingSettings.NamedPipesConfigured(host.RpcProtocols))
                 return new("The host Server service is stopped with print RPC over named pipes configured.", "Print host administrator",
                     "Use Check and repair if the Server service is configured for automatic startup.");
@@ -126,6 +139,12 @@ internal static class Diagnose
                         : "Automatic repair requires one active Public or Private network profile. Ask the host administrator to review the active network and firewall policy.",
                     canRepair ? Repair.SecureHostSharing : Repair.None);
             }
+            if (report.Connectivity?.Health?.Categories is ["Private"]
+                && host.Firewall is { ActiveProfiles: 2, EnabledLocally: 2 }
+                && report.Advanced?.FirewallRules?.PrivatePrintRuleDisabled() == true)
+                return new("A built-in Private printer sharing rule is disabled.", "Print host administrator",
+                    "On a trusted network, use Check and repair to enable the required Private rules and verify the firewall policy.",
+                    Repair.SecureHostSharing);
             if (host.Privacy is { Value: 0, Error: 0 })
                 return new("The host has an explicit RPC privacy override.", "Print host administrator",
                     "Confirm the host and clients are updated. Select Restore RPC privacy to enforce it and schedule a restart of the Spooler or host.");
@@ -170,12 +189,14 @@ internal static class Diagnose
 
         if (queue is null && report.Connectivity is { PrintServerError: 0, Session: { Error: 0, SharePublished: true } })
             return new("The selected queue did not respond in time, but the print server opened.", "Client user or print host operator",
-                "The printer share is listed. If the connection is already installed, try printing a short document. "
-                + "If it stalls, check the selected queue on the host and diagnose again.");
+                (report.LiveQueueFailure is LiveQueueFailure failure ? failure.Describe() + " " : "")
+                + "Print a test page from the queue on the host. If it prints, open the host's queue and try a test page from the client. "
+                + "Check whether the client job appears or stalls, then compare the client and host reports.");
 
         if (queue is null)
             return new("The live queue check did not complete.", "Client user or IT",
-                "Check host availability and retry diagnosis. No repair is available until the selected queue is verified.");
+                (report.LiveQueueFailure is LiveQueueFailure unavailable ? unavailable.Describe() + " " : "")
+                + "Check host availability and retry diagnosis before applying a repair.");
 
         if (queue.Code != 0)
         {
@@ -250,6 +271,8 @@ internal static class Diagnose
         if (queue.DetailsError != 0)
             return new("Windows opened the queue but could not read its properties.", "Print host operator or IT",
                 "Check the queue permission and host spooler before applying a repair.");
+        if (((queue.QueueStatus ?? 0) & QueuePendingDeletion) != 0)
+            return PendingDeletion();
 
         if (inventory is null || inventory.InventoryError != 0)
             return new("The live queue is reachable. The local printer inventory is unavailable.", "Client user or IT",
@@ -294,6 +317,9 @@ internal static class Diagnose
             "If the same connection still fails in Windows, you can reconnect it. Kumpuni checks for queued jobs before removing it.",
             queue.Jobs == 0 && inventory.DefaultError == 0 ? Repair.Reconnect : Repair.None);
     }
+
+    private static Decision PendingDeletion() => new("Windows marked the selected print queue for deletion.", "Print host operator",
+        "Check its jobs and close open printer windows. If it remains pending, have the host administrator finish or recover the queue during maintenance, then recheck the share.");
 
     public static uint? ParseReported(string text)
     {

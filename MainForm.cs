@@ -819,6 +819,10 @@ internal sealed class MainForm : Form
 
         if (advanced.Queue is QueueAdministration queue)
         {
+            if (queue.Status is uint status)
+                output.AppendLine((status & Diagnose.QueuePendingDeletion) != 0
+                    ? "Hosted queue status: Pending deletion."
+                    : $"Hosted queue status: 0x{status:X8}.");
             QueuePermissions security = queue.Permissions;
             output.AppendLine(security.Error == 0
                 ? $"Queue discretionary ACL: {security.Dacl}, {security.AceCount?.ToString() ?? "unknown"} entries."
@@ -985,7 +989,7 @@ internal sealed class MainForm : Form
         Repair.SignInToHost => "Sign in to print host",
         Repair.EnableSmbClient => "Turn on Client for Microsoft Networks",
         Repair.EnableSmbServer => "Turn on File and Printer Sharing",
-        Repair.SecureHostSharing => "Set network to Private and turn on the firewall",
+        Repair.SecureHostSharing => "Repair Private printer sharing",
         _ => "Apply repair"
     };
 

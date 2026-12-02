@@ -108,10 +108,11 @@ internal static partial class NativePrinting
         return false;
     }
 
-    internal static QueueProbe ReadQueue(string name, bool live)
+    internal static QueueProbe ReadQueue(string name, bool live, Action<string>? entering = null)
     {
         var defaults = new PrinterDefaults { DesiredAccess = PrintAccess };
         var options = new PrinterOptions { Size = (uint)Marshal.SizeOf<PrinterOptions>(), Flags = 1 };
+        entering?.Invoke(live ? nameof(OpenPrinter2W) : nameof(OpenPrinterW));
         bool opened = live
             ? OpenPrinter2W(name, out IntPtr handle, in defaults, in options)
             : OpenPrinterW(name, out handle, in defaults);
@@ -120,6 +121,7 @@ internal static partial class NativePrinting
 
         try
         {
+            entering?.Invoke(nameof(GetPrinterW));
             if (GetPrinterW(handle, 2, IntPtr.Zero, 0, out int needed))
                 return new(0, 13, null);
             int error = LastError();
@@ -136,7 +138,11 @@ internal static partial class NativePrinting
             }
             finally { Marshal.FreeHGlobal(buffer); }
         }
-        finally { ClosePrinter(handle); }
+        finally
+        {
+            entering?.Invoke(nameof(ClosePrinter));
+            ClosePrinter(handle);
+        }
     }
 
     private static QueueDetails ReadDetails(PrinterInfo2 row) =>

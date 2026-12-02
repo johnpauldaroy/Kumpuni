@@ -83,6 +83,11 @@ internal static class QuickRepair
                 return AttemptAsync(() => HostSignIn.SignInAsync(target, Form.ActiveForm));
             if (action == Repair.RestoreTcpPrintRpc)
                 return AttemptAsync(() => RpcTransportRepair.ConfirmAsync(target, Form.ActiveForm));
+            if (action == Repair.SecureHostSharing && MessageBox.Show(Form.ActiveForm,
+                "Enable the required Private printer sharing rules and firewall on this host? Kumpuni switches a Public network to Private if needed. "
+                + "Continue only on a network you trust.", MainForm.ActionLabel(action), MessageBoxButtons.OKCancel,
+                MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK)
+                return Task.FromResult(new ActionResult("The Private printer sharing repair was cancelled.", Code: 1223));
             return AttemptAsync(() => Diagnose.Elevated(action)
                 ? ApplyElevatedAsync(target, action) : ApplyWorkerAsync("--repair", target.Path, action));
         }
@@ -109,7 +114,7 @@ internal static class QuickRepair
             : run.Final is null ? run.Summary : finding.Details;
 
         if (clean && last is { Sharing.LocalHost: not true, Queue: { QueueStatus: uint status } }
-            && (status & Diagnose.QueueNeedsAttention) != 0)
+            && (status & Diagnose.QueuePendingDeletion) == 0 && (status & Diagnose.QueueNeedsAttention) != 0)
         {
             title = "The printer needs attention";
             detail = "Check the print host and the printer's display for an offline, paused, paper, or device error.";
@@ -160,6 +165,8 @@ internal static class QuickRepair
                 && !SharingSettings.RemoteSpoolerBlocked(host.RemoteSpooler)
                 && (!SharingSettings.NamedPipesConfigured(host.RpcProtocols) || host.Server.State == 4)
                 && host.FirewallService.State != 1 && report.Advanced?.Spool.FreeBytes != 0
+                && ((report.Advanced?.Queue?.Status ?? 0) & Diagnose.QueuePendingDeletion) == 0
+                && report.Advanced?.FirewallRules?.PrivatePrintRuleDisabled() != true
                 && report.Advanced?.Queue?.Jobs.Blocked is not > 0
                 && report.Advanced?.Queue?.Permissions.Dacl is not "Empty";
         return report.Queue is { Code: 0, DetailsError: 0, DriverKnown: true, PortKnown: true, QueueStatus: uint status }

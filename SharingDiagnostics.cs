@@ -11,11 +11,17 @@ namespace Kumpuni;
 internal sealed record RuleCounts(int Allow, int Block, int Disabled);
 internal sealed record FirewallRules(string Store, int ActiveStoreError, int Profiles,
     RuleCounts Smb, RuleCounts RpcMapper, RuleCounts PrintRpc, RuleCounts DiscoveryInbound, RuleCounts DiscoveryOutbound,
-    RuleCounts? CustomInbound, int? CustomRulesError);
+    RuleCounts? CustomInbound, int? CustomRulesError)
+{
+    internal bool PrivatePrintRuleDisabled() => Profiles == 2
+        && (Smb is { Allow: 0, Block: 0, Disabled: > 0 }
+            || RpcMapper is { Allow: 0, Block: 0, Disabled: > 0 }
+            || PrintRpc is { Allow: 0, Block: 0, Disabled: > 0 });
+}
 internal sealed record SpoolStorage(string Source, int FolderError, ulong? FreeBytes, ulong? TotalBytes, int VolumeError);
 internal sealed record QueuePermissions(int Error, string? Dacl, uint? AceCount, int ManageError);
 internal sealed record QueueJobs(int Error, int Sampled, int Blocked, int Paused, int Printing, bool SampleLimitReached);
-internal sealed record QueueAdministration(QueuePermissions Permissions, QueueJobs Jobs);
+internal sealed record QueueAdministration(QueuePermissions Permissions, QueueJobs Jobs, uint? Status = null);
 internal sealed record DriverReadiness(int InventoryError, int? MatchingDriverCount, uint? DriverModel, string? Version);
 internal sealed record PrintFrameworkFile(string Name, string? Version, int Error);
 internal sealed record AdvancedSharing(ServiceReading DiscoveryProvider, ServiceReading DiscoveryPublication,
@@ -82,7 +88,8 @@ internal static class SharingDiagnostics
                 && Diagnose.Same(queue.Details?.Share, target.Share))
             : null;
         SpoolStorage storage = ReadSpoolStorage(hosted?.Name);
-        QueueAdministration? queue = hosted is null ? null : NativePrinting.ReadQueueAdministration(hosted.Name, JobLimit);
+        QueueAdministration? queue = hosted is null ? null : NativePrinting.ReadQueueAdministration(hosted.Name, JobLimit)
+            with { Status = hosted.Details?.Status };
         QueueProbe? probe = hosted is null
             && await Task.WhenAny(live, Task.Delay(TimeSpan.FromMilliseconds(1500))) == live
             && live.IsCompletedSuccessfully ? await live : null;

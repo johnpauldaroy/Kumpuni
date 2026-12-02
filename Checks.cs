@@ -278,6 +278,23 @@ internal static class Checks
                 Machine = machine with { Build = 19045 }, Queue = null, Inventory = connected with { Default = target.Path },
                 Connectivity = managementUnknown.Connectivity! with { PrintServerError = 0 }
             }) is { Action: Repair.None } queueTimeout && queueTimeout.Finding.Contains("the print server opened"));
+        Report readingQueueTimedOut = managementUnknown with
+        {
+            Queue = null,
+            Connectivity = managementUnknown.Connectivity! with { PrintServerError = 0 },
+            LiveQueueFailure = new("GetPrinterW", 1460)
+        };
+        Decision readingQueueFinding = DecisionFor(TaskKind.Connect, readingQueueTimedOut);
+        using var readingQueueJson = JsonDocument.Parse(SharedRepair.SerializeReport(target, TaskKind.Connect, null,
+            readingQueueTimedOut, readingQueueFinding, null, false, null));
+        JsonElement queueFailure = readingQueueJson.RootElement.GetProperty("Evidence").GetProperty("LiveQueueFailure");
+        Check("A queue timeout records the Windows call and guides a host and client print test without applying a repair",
+            readingQueueFinding.Action == Repair.None && readingQueueFinding.Details.Contains("GetPrinterW")
+            && readingQueueFinding.Details.Contains("client job appears")
+            && queueFailure.GetProperty("WindowsCall").GetString() == "GetPrinterW"
+            && queueFailure.GetProperty("Error").GetInt32() == 1460
+            && new LiveQueueFailure("OpenPrinter2W", 1460).Describe().Contains("OpenPrinter2W")
+            && !new LiveQueueFailure("ClosePrinter", 13).Describe().Contains("timed out"));
         Report rpcBlocked = ipcOpened with
         {
             Inventory = absent,
@@ -587,6 +604,36 @@ internal static class Checks
             new("QueueOverride", 0, 0, 1024, 0),
             new(new(0, "Configured", 3, 5), counts), new(0, 0, null, null));
         Report advancedReport = servingHost with { Sharing = servingHost.Sharing! with { Privacy = new(1) }, Advanced = current };
+        RuleCounts allowedRules = new(1, 0, 0);
+        var disabledPrintRules = new FirewallRules("LocalRules", 5, 2, allowedRules, allowedRules, new(0, 0, 1),
+            new(0, 0, 0), new(0, 0, 0), null, null);
+        Report disabledPrivateRule = secureHost with { Advanced = current with { FirewallRules = disabledPrintRules } };
+        Report repairedPrivateRule = disabledPrivateRule with
+        {
+            Advanced = disabledPrivateRule.Advanced! with { FirewallRules = disabledPrintRules with { PrintRpc = allowedRules } }
+        };
+        Check("Check and repair can restore a disabled built-in Private printing rule with the firewall already on",
+            SharedRepair.Next(TaskKind.Connect, target, disabledPrivateRule, null, false, none) == Repair.SecureHostSharing
+            && SharedRepair.Next(TaskKind.Connect, target, repairedPrivateRule, null, false, none) == Repair.None
+            && SharedRepair.Next(TaskKind.Connect, target, disabledPrivateRule with
+            {
+                Advanced = current with { FirewallRules = disabledPrintRules with { PrintRpc = new(0, 1, 1) } }
+            }, null, false, none) == Repair.None);
+        SharedRepairRun disabledRuleRun = SharedRepair.ExecuteAsync(TaskKind.Connect, target, disabledPrivateRule, null, false,
+            _ => Task.FromResult(new ActionResult("Windows read back the requested change.", Verified: true)),
+            () => Task.FromResult<Report?>(disabledPrivateRule)).GetAwaiter().GetResult();
+        Check("A disabled Private print rule remaining in the follow-up cannot verify the repair",
+            disabledRuleRun.Steps is [{ Action: Repair.SecureHostSharing, StateMatches: false }]);
+        Report hostPendingDeletion = advancedReport with
+        {
+            Advanced = current with { Queue = current.Queue! with { Status = Diagnose.QueuePendingDeletion } }
+        };
+        Check("A queue pending deletion receives host recovery guidance without a connection or sharing repair",
+            DecisionFor(TaskKind.Connect, hostPendingDeletion) is { Action: Repair.None } pendingHost
+            && pendingHost.Finding.Contains("marked the selected print queue for deletion")
+            && SharedRepair.Next(TaskKind.Connect, target, hostPendingDeletion, null, true, none) == Repair.None
+            && DecisionFor(TaskKind.Connect, healthy with { Queue = live with { QueueStatus = Diagnose.QueuePendingDeletion } })
+                is { Action: Repair.None } pendingClient && pendingClient.Finding == pendingHost.Finding);
         Check("A full spool volume becomes a host finding",
             DecisionFor(TaskKind.Print, advancedReport).Finding.Contains("no free space", StringComparison.Ordinal));
         Report emptyAcl = advancedReport with
@@ -617,6 +664,16 @@ internal static class Checks
         Check("Paired reports compare live access and known RPC protocols",
             differences.Any(row => row is { Field: "Print RPC protocol", Client: "Named pipes", Host: "TCP" })
             && differences.Any(row => row is { Field: "Live queue access", Client: "Open error 5", Host: "Opened" }));
+        using var timedClientImport = JsonDocument.Parse("""
+            {"SchemaVersion":2,"Evidence":{"Sharing":{"LocalHost":false},"LiveQueueFailure":{"Error":1460,"WindowsCall":"GetPrinterW"}}}
+            """);
+        using var pendingHostImport = JsonDocument.Parse("""
+            {"SchemaVersion":2,"Evidence":{"Sharing":{"LocalHost":true},"Advanced":{"Queue":{"Status":4}}}}
+            """);
+        ReportDifference[] pendingRows = SharingReportComparison.Compare(timedClientImport.RootElement, pendingHostImport.RootElement);
+        Check("Paired reports display the timed-out queue call and pending deletion status",
+            pendingRows.Any(row => row is { Field: "Live queue access", Client: "Timed out in GetPrinterW" })
+            && pendingRows.Any(row => row is { Field: "Hosted queue status", Host: "Pending deletion" }));
         using var clientFramework = JsonDocument.Parse("""
             {"SchemaVersion":2,"Evidence":{"Sharing":{"LocalHost":false},"Advanced":{"Framework":[
               {"Name":"UNIDRV.DLL","Version":"0.3.26100.6584","Error":0},{"Name":"UNIDRVUI.DLL","Version":"0.3.26100.6584","Error":0},

@@ -85,6 +85,12 @@ internal static class Worker
             }
             if (action == Repair.RestoreTcpPrintRpc)
                 return RpcTransportRepair.DescribeResult(process.ExitCode);
+            if (networkAction && process.ExitCode == Connectivity.NetworkRepairRolledBack)
+                return new($"Windows could not complete the change to {subject}. Kumpuni verified that the changed settings were restored.",
+                    Code: process.ExitCode);
+            if (networkAction && process.ExitCode is Connectivity.NetworkRepairRollbackIncomplete or 1460)
+                return new($"Windows could not verify every change to {subject}. Review the current settings in the follow-up report.",
+                    Code: process.ExitCode);
             if (process.ExitCode != 0)
                 return new($"Windows did not verify the requested change to {subject}.", Code: process.ExitCode);
             return action switch
@@ -105,7 +111,9 @@ internal static class Worker
     {
         Machine machine = Machine.Read();
         Task<NetworkEvidence> network = ProbeNetworkAsync(target.Host);
-        Task<QueueProbe> queue = Task.Run(() => NativePrinting.ReadQueue(target.Path, live: true));
+        string? queueCall = null;
+        Task<QueueProbe> queue = Task.Run(() => NativePrinting.ReadQueue(target.Path, live: true,
+            call => Volatile.Write(ref queueCall, call)));
         Task<AdvancedSharing> advanced = Task.Run(() => SharingDiagnostics.CollectAsync(target, queue));
         Task<(PrintEvent[] Events, bool Available)> events = Task.Run(() => ReadEvents(target.Path, target.Share, isShared: true));
         Task<Inventory> inventory = Task.Run(NativePrinting.ReadInventory);
@@ -113,8 +121,10 @@ internal static class Worker
         Task<ConnectivityEvidence> connectivity = Task.Run(() => Connectivity.CollectAsync(target));
 
         // Preserve the transport and service evidence when the Windows print probe stalls.
-        Observation? live = await Task.WhenAny(queue, Task.Delay(TimeSpan.FromSeconds(10))) == queue && queue.IsCompletedSuccessfully
-            ? (await queue).Observation() : null;
+        Task completed = await Task.WhenAny(queue, Task.Delay(TimeSpan.FromSeconds(10)));
+        Observation? live = queue.IsCompletedSuccessfully ? (await queue).Observation() : null;
+        LiveQueueFailure? queueFailure = live is null
+            ? new(Volatile.Read(ref queueCall), queue.IsFaulted || completed == queue ? 13 : 1460) : null;
         await Task.WhenAny(Task.WhenAll(events, inventory, sharing, advanced, connectivity), Task.Delay(TimeSpan.FromSeconds(10)));
         (PrintEvent[] Events, bool Available) printEvents = events.IsCompletedSuccessfully ? events.Result : ([], false);
         Inventory? current = inventory.IsCompletedSuccessfully ? inventory.Result : null;
@@ -127,9 +137,9 @@ internal static class Worker
                 cached = await clientCache;
         }
         return new(machine, current, await network, live,
-            printEvents.Events, printEvents.Available, live is null ? "Live queue probe timed out." : null, ReadPolicy(),
+            printEvents.Events, printEvents.Available, queueFailure?.Describe(), ReadPolicy(),
             sharing.IsCompletedSuccessfully ? sharing.Result : null, advanced.IsCompletedSuccessfully ? advanced.Result : null, cached,
-            connectivity.IsCompletedSuccessfully ? connectivity.Result : null);
+            connectivity.IsCompletedSuccessfully ? connectivity.Result : null, queueFailure);
     }
 
     public static async Task<ConsoleSnapshot> ScanConsoleAsync()

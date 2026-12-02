@@ -39,6 +39,8 @@ internal static class SharingReportComparison
             Row("TCP 135 from this PC", Reachability(client, "Network.RpcMapper"), Reachability(host, "Network.RpcMapper")),
             Row("TCP 445 from this PC", Reachability(client, "Network.Smb"), Reachability(host, "Network.Smb")),
             Row("Live queue access", QueueAccess(client), QueueAccess(host)),
+            Row("Hosted queue status", "Not applicable", Integer(host, "Advanced.Queue.Status") is int status
+                ? (status & Diagnose.QueuePendingDeletion) != 0 ? "Pending deletion" : $"0x{status:X8}" : "Unknown"),
             Row("Share published on host", "Not applicable", Boolean(host, "Sharing.SharedQueuePresent")),
             Row("Local driver matches", Number(client, "Advanced.Driver.MatchingDriverCount"), Number(host, "Advanced.Driver.MatchingDriverCount")),
             Row("Registered driver version", VersionText(client, "Advanced.Driver.Version"), VersionText(host, "Advanced.Driver.Version")),
@@ -178,6 +180,12 @@ internal static class SharingReportComparison
     {
         int? open = Integer(item, "Queue.Code");
         int detail = Integer(item, "Queue.DetailsError") ?? 0;
+        if (open is null && Integer(item, "LiveQueueFailure.Error") is int failure)
+        {
+            string? call = Text(item, "LiveQueueFailure.WindowsCall", "OpenPrinter2W", "GetPrinterW", "ClosePrinter");
+            string result = failure == 1460 ? "Timed out" : $"Probe error {failure}";
+            return call is "OpenPrinter2W" or "GetPrinterW" or "ClosePrinter" ? $"{result} in {call}" : result;
+        }
         return open switch { null => "Unknown", 0 when detail == 0 => "Opened", 0 => $"Properties error {detail}", _ => $"Open error {open}" };
     }
 }
