@@ -494,6 +494,8 @@ internal sealed class MainForm : Form
                 return await HostSignIn.SignInAsync(target, this);
             if (action == Repair.RestoreTcpPrintRpc)
                 return await RpcTransportRepair.ConfirmAsync(target, this);
+            if (action == Repair.LocalPortQueue)
+                return await LocalPortFallback.ApplyAsync(target, this);
             ActionResult? result = Diagnose.Elevated(action)
                 ? await Worker.RunElevatedRepairAsync(target, action)
                 : (await Worker.RunAsync("--repair", target.Path, action))?.Action;
@@ -527,7 +529,7 @@ internal sealed class MainForm : Form
                 + "You can save the credential for other Windows apps. Windows handles the password.",
             _ => "Apply this repair?"
         };
-        if (action != Repair.RestoreTcpPrintRpc && MessageBox.Show(this, $"{_target.Path}\n\n{prompt}", ActionLabel(action),
+        if (action is not (Repair.RestoreTcpPrintRpc or Repair.LocalPortQueue) && MessageBox.Show(this, $"{_target.Path}\n\n{prompt}", ActionLabel(action),
             MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK)
             return;
 
@@ -536,7 +538,9 @@ internal sealed class MainForm : Form
         SetBusy(true, "Waiting for Windows to complete the selected action.");
         try
         {
-            if (action is Repair.SignInToHost or Repair.RestoreTcpPrintRpc && _report is Report first && _target is Target target)
+            // These actions can lead to a follow-up step: sign-in before connecting, or the Local Port fallback after 0x11B.
+            if (action is Repair.SignInToHost or Repair.RestoreTcpPrintRpc or Repair.Connect or Repair.LocalPortQueue
+                && _report is Report first && _target is Target target)
             {
                 _run = await SharedRepair.ExecuteAsync(TaskKind.Connect, target, first, _reportedCode, false,
                     next => ExecuteActionAsync(target, next), () => ReadDiagnosisAsync(target));
@@ -554,7 +558,7 @@ internal sealed class MainForm : Form
                 _waiting.Stop();
                 _mutating = false;
                 Render();
-                SetBusy(false, action is Repair.SignInToHost or Repair.RestoreTcpPrintRpc && _run is not null
+                SetBusy(false, _run is not null
                     ? _run.Summary : "Action finished. Diagnose again before applying another repair.");
             }
         }
@@ -649,19 +653,41 @@ internal sealed class MainForm : Form
             : inventory.Default is null ? "None" : "Another printer";
 
         var output = new StringBuilder();
-        output.AppendLine(decision.Finding).AppendLine($"Owner: {decision.Owner}").AppendLine(decision.Details);
+        ReportSummary summary = ReportSummary.Build(target, report, decision);
+        output.AppendLine(summary.Healthy ? "✔ RESULT: WORKING" : "✘ RESULT: NEEDS ATTENTION")
+            .AppendLine(summary.Headline).AppendLine()
+            .AppendLine("WHAT TO DO").AppendLine(summary.NextStep).AppendLine($"Who should do it: {summary.Owner}");
         if (_run is SharedRepairRun run)
         {
-            output.AppendLine().AppendLine(run.Summary);
+            output.AppendLine().AppendLine("WHAT KUMPUNI DID").AppendLine(run.Summary);
             foreach (SharedRepairStep step in run.Steps)
             {
-                output.AppendLine($"[{step.FinishedAt.LocalDateTime:t}] {ActionLabel(step.Action)}. {step.Result.Message}");
+                bool passed = step.Result.Verified && step.StateMatches != false || LocalPortFallback.Superseded(step, run.Steps);
+                output.AppendLine($"{(passed ? "✔" : "✘")} [{step.FinishedAt.LocalDateTime:t}] {ActionLabel(step.Action)}. {step.Result.Message}");
                 if (step.Result.Code is int code)
-                    output.AppendLine($"Windows error: {ErrorText(code)}");
+                    output.AppendLine($"     Windows error: {ErrorText(code)}");
                 if (step.StateMatches == false)
-                    output.AppendLine("The follow-up check did not see the expected state.");
+                    output.AppendLine("     The follow-up check did not see the expected state.");
+                if (LocalPortFallback.Superseded(step, run.Steps))
+                    output.AppendLine("     Replaced by the local print queue below.");
             }
         }
+        else if (_lastResult is ActionResult single)
+        {
+            output.AppendLine().AppendLine("WHAT KUMPUNI DID")
+                .AppendLine($"{(single.Verified ? "✔" : "✘")} {single.Message}");
+            if (single.Code is int error)
+                output.AppendLine($"     Windows error: {ErrorText(error)}");
+        }
+
+        output.AppendLine().AppendLine("CHECKS");
+        foreach (CheckLine check in summary.Checks)
+        {
+            output.AppendLine($"{check.Symbol}  {check.Label}");
+            if (check.Note is string note)
+                output.AppendLine($"     {note}");
+        }
+        output.AppendLine().AppendLine("TECHNICAL DETAILS");
 
         if (_knownIssues.Length > 0)
         {
@@ -716,20 +742,45 @@ internal sealed class MainForm : Form
 
         if (_lastResult is ActionResult result)
         {
-            if (_run is null)
-            {
-                output.AppendLine().AppendLine(result.Message);
-                if (result.Code is int error)
-                    output.AppendLine($"Windows error: {ErrorText(error)}");
-            }
             if (result.JobState is not null)
                 output.AppendLine($"Test page: {(_pageConfirmed ? "Physical output confirmed by the user" : result.JobState)}");
         }
 
         _results.Text = output.ToString();
+        HighlightResults();
         _results.SelectionStart = 0;
+        _results.SelectionLength = 0;
         _results.ScrollToCaret();
         SyncButtons();
+    }
+
+    private static readonly string[] ResultHeadings = ["WHAT TO DO", "WHAT KUMPUNI DID", "CHECKS", "TECHNICAL DETAILS"];
+
+    // Colours the pass, fail and unknown marks and bolds the section headings of the plain-text report.
+    private void HighlightResults()
+    {
+        using var bold = new Font(_results.Font, FontStyle.Bold);
+        string[] lines = _results.Lines;
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i];
+            int start = _results.GetFirstCharIndexFromLine(i);
+            if (start < 0 || line.Length == 0)
+                continue;
+            Color? mark = line[0] switch { '✔' => Color.FromArgb(22, 128, 61), '✘' => Color.FromArgb(196, 43, 28), '?' => Color.FromArgb(150, 110, 0), _ => null };
+            if (mark is Color color)
+            {
+                _results.Select(start, line.StartsWith("✔ RESULT", StringComparison.Ordinal) || line.StartsWith("✘ RESULT", StringComparison.Ordinal) ? line.Length : 1);
+                _results.SelectionColor = color;
+                if (line.Contains("RESULT:", StringComparison.Ordinal))
+                    _results.SelectionFont = bold;
+            }
+            else if (ResultHeadings.Contains(line, StringComparer.Ordinal))
+            {
+                _results.Select(start, line.Length);
+                _results.SelectionFont = bold;
+            }
+        }
     }
 
     private static void AppendSharingEvidence(StringBuilder output, SharingEvidence? sharing)
@@ -990,6 +1041,7 @@ internal sealed class MainForm : Form
         Repair.EnableSmbClient => "Turn on Client for Microsoft Networks",
         Repair.EnableSmbServer => "Turn on File and Printer Sharing",
         Repair.SecureHostSharing => "Repair Private printer sharing",
+        Repair.LocalPortQueue => "Create local print queue",
         _ => "Apply repair"
     };
 

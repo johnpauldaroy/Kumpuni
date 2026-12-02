@@ -182,8 +182,13 @@ internal static class SharedRepair
             ExportedAt = DateTimeOffset.UtcNow,
             Operation = task.ToString(),
             ReportedCode = reported,
+            Summary = ReportSummary.Build(target, report, decision) is var summary ? new
+            {
+                summary.Healthy,
+                Checks = summary.Checks.Select(check => new { State = check.State.ToString(), check.Label, check.Note })
+            } : null,
             Evidence = RedactedEvidence(target, report),
-            decision.Finding,
+            Finding = report.LocalPortQueue is string local ? decision.Finding.Replace(local, "[local queue]", StringComparison.Ordinal) : decision.Finding,
             decision.Owner,
             decision.Details,
             OfferedAction = decision.Action.ToString(),
@@ -209,6 +214,7 @@ internal static class SharedRepair
     {
         report.Machine, report.Network, report.Queue, report.Events, report.EventsAvailable, report.UnavailableReason,
         report.Policy, report.Sharing, report.Advanced, report.CachedQueue, report.Connectivity, report.LiveQueueFailure,
+        LocalPortQueuePresent = report.LocalPortQueue is not null,
         Inventory = report.Inventory is not Inventory inventory ? null : new
         {
             inventory.InventoryError, inventory.DefaultError, inventory.SpoolerState, inventory.SpoolerError, inventory.AutomaticStart,
@@ -279,6 +285,7 @@ internal static class SharedRepair
                 _ => report.Connectivity?.Session is { IpcError: int and not 0 } ? false : null
             }
         },
+        Repair.LocalPortQueue => report.LocalPortQueue is not null,
         Repair.Connect or Repair.Reconnect => report.Inventory is { InventoryError: 0 } inventory
             ? inventory.Connections.Any(connection => Diagnose.Same(connection, target.Path)) : null,
         Repair.SetDefault => report.Inventory is { DefaultError: 0 } defaults ? Diagnose.Same(defaults.Default, target.Path) : null,
@@ -303,6 +310,13 @@ internal static class SharedRepair
             steps.Add(new(action, started, finished, result, latest is not null, stateMatches));
             if (latest is null)
                 return new(initial, null, steps.ToArray(), "Windows did not return post-repair evidence. Check the action results before retrying.");
+            // 0x11B from Connect is evidence for the Local Port fallback rather than the end of the run.
+            if (action == Repair.Connect && result is { Verified: false, Code: LocalPortFallback.ConnectionRefused }
+                && LocalPortFallback.Eligible(latest))
+            {
+                reported = LocalPortFallback.ConnectionRefused;
+                continue;
+            }
             if (!result.Verified)
                 return new(initial, latest, steps.ToArray(), "A repair could not be verified. Review the action log and remaining finding.");
             if (stateMatches == false)
@@ -316,6 +330,9 @@ internal static class SharedRepair
             : "Repair run finished. Review the verified results and any remaining findings.";
         if (attempted.Contains(Repair.RestoreRpcPrivacy))
             summary = "RPC privacy was saved. Arrange a Spooler or device restart and verify printing from the client.";
+        if (steps.Any(step => step is { Action: Repair.LocalPortQueue, Result.Verified: true }))
+            summary = "Windows refused the standard shared connection (0x0000011B). Kumpuni created a local queue that prints to the share over SMB. "
+                + "Check the test page, then print from that queue.";
         return new(initial, latest, steps.ToArray(), summary);
     }
 }

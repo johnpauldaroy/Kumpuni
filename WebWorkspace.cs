@@ -284,10 +284,16 @@ internal sealed class WebWorkspace : UserControl
             bool inspected = outcome.Ready || outcome.SharedReport is not null || outcome.LocalBefore is not null;
             bool checkedAfterRepair = outcome.SharedRun?.Final is not null || outcome.LocalAfter is not null;
             KnownIssue[] issues = await ReadKnownIssuesAsync(outcome);
+            ReportSummary summary = QuickRepair.Summarize(profile, outcome);
             Send(new
             {
                 type = "outcome", outcome.Ready, outcome.Title, outcome.Detail, outcome.Steps, outcome.RanAt,
                 inspected, checkedAfterRepair,
+                summary = new
+                {
+                    summary.Healthy, summary.Headline, summary.NextStep, summary.Owner,
+                    checks = summary.Checks.Select(check => new { state = check.State.ToString().ToLowerInvariant(), check.Label, check.Note })
+                },
                 knownIssues = issues.Select(issue => new { issue.Title, issue.Detail, status = issue.StatusText, issue.Url })
             });
         }
@@ -352,7 +358,15 @@ internal sealed class WebWorkspace : UserControl
         {
             repairRuns++;
             update(new(QuickPhase.Diagnose, "Fixture queue check"));
-            return Task.FromResult(new QuickOutcome("Fixture ready", "Windows queue verification sample.", true, [], DateTimeOffset.UtcNow));
+            // A refused connection with SMB working, so the checklist shows passed and failed lines.
+            Target fixture = Target.Parse(profile.Queue)!;
+            var report = new Report(Machine.Read() with { Workstation = true }, new([], null, 0, 0, 4, 0, true), new(true, true, true),
+                new Observation(0, 0, 0, true, true), [], true, null,
+                Connectivity: new(new(0, 1, true), 0, [], new([new("Ethernet", true, true)], ["Private"], [], []), 0, []));
+            Decision decision = Diagnose.Choose(TaskKind.Connect, fixture, report, LocalPortFallback.ConnectionRefused);
+            return Task.FromResult(new QuickOutcome("Fixture ready", decision.Details, false,
+                [new("Connect printer", false, LocalPortFallback.ConnectionRefused, "Windows could not add the connection.")],
+                DateTimeOffset.UtcNow, report, decision));
         });
 
         string stage = "load";
@@ -385,6 +399,11 @@ internal sealed class WebWorkspace : UserControl
                 await core.ExecuteScriptAsync("document.querySelector('#run').click()");
                 await Expect("OneClickOutcome", "document.querySelector('#runStatus').textContent === 'Fixture ready' && !document.querySelector('#report').disabled");
                 results["CalledNativeWorkflow"] = repairRuns == 1;
+                await Expect("OneClickChecklist", "document.querySelector('#repairDetail .result').textContent.startsWith('✘ Needs attention')"
+                    + " && document.querySelectorAll('#repairDetail .check.pass').length >= 5 && document.querySelectorAll('#repairDetail .check.fail').length >= 2");
+                await core.ExecuteScriptAsync("document.querySelector('#repairDetail').scrollIntoView({ block: 'start' })");
+                await Task.Delay(400);
+                await Capture("Kumpuni-check-and-fix.png");
                 await core.ExecuteScriptAsync("document.querySelector('#driversTab').click()");
                 await Expect("DriverInventory", "document.querySelector('#inventory table caption').textContent === 'Windows printer drivers'");
                 await core.ExecuteScriptAsync("document.querySelector('#portsTab').click()");

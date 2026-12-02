@@ -597,6 +597,80 @@ internal static class Checks
             && sharedRun.GetProperty("Actions").GetArrayLength() == 2
             && sharedRun.GetProperty("Actions")[1].GetProperty("Action").GetString() == "SetDefault");
 
+        Report refused = before with { Connectivity = link with { Session = new(0, 1, true), PrintServerError = 0 } };
+        Report fallbackReady = refused with { LocalPortQueue = "Office Printer (PRINT01)" };
+        Check("0x11B on a reachable share offers the Local Port queue and an existing one is reported instead",
+            DecisionFor(TaskKind.Connect, refused, 283).Action == Repair.LocalPortQueue
+            && DecisionFor(TaskKind.Connect, refused with { Queue = new(283) }).Action == Repair.LocalPortQueue
+            && DecisionFor(TaskKind.Connect, refused).Action == Repair.Connect
+            && DecisionFor(TaskKind.Connect, before, 283).Action == Repair.Connect
+            && DecisionFor(TaskKind.Connect, refused with { Machine = machine with { Workstation = false } }, 283).Action == Repair.Connect
+            && DecisionFor(TaskKind.Connect, fallbackReady, 283) is { Action: Repair.None } inUse
+            && inUse.Finding.Contains("Office Printer (PRINT01)", StringComparison.Ordinal)
+            && DecisionFor(TaskKind.Connect, healthy with { Queue = new(283) }).Action == Repair.None
+            && DecisionFor(TaskKind.Connect, fallbackReady with { HostCredentialSaved = false }).Action == Repair.SignInToHost
+            && DecisionFor(TaskKind.Connect, fallbackReady with { HostCredentialSaved = true }).Action == Repair.None);
+        var fallbackSnapshots = new Queue<Report?>([refused, fallbackReady]);
+        var fallbackActions = new List<Repair>();
+        SharedRepairRun fallbackRun = SharedRepair.ExecuteAsync(TaskKind.Connect, target, refused, null, false, action =>
+            {
+                fallbackActions.Add(action);
+                return Task.FromResult(action == Repair.Connect
+                    ? new ActionResult("Windows could not add the connection.", Code: 283)
+                    : new ActionResult("Windows created the local queue.", Verified: true, JobState: "Submitted"));
+            }, () => Task.FromResult(fallbackSnapshots.Dequeue())).GetAwaiter().GetResult();
+        Check("A Connect refused with 0x11B continues once into the verified Local Port queue",
+            fallbackActions.SequenceEqual([Repair.Connect, Repair.LocalPortQueue]) && fallbackSnapshots.Count == 0
+            && fallbackRun.Steps is [{ Action: Repair.Connect, Result.Code: 283 }, { Action: Repair.LocalPortQueue, StateMatches: true }]
+            && fallbackRun.Summary.Contains("local queue", StringComparison.Ordinal));
+        SharedRepairRun ineligibleRun = SharedRepair.ExecuteAsync(TaskKind.Connect, target, before, null, false,
+            _ => Task.FromResult(new ActionResult("Windows could not add the connection.", Code: 283)),
+            () => Task.FromResult<Report?>(before)).GetAwaiter().GetResult();
+        Check("0x11B without an open SMB session stops after the failed Connect",
+            ineligibleRun.Steps is [{ Action: Repair.Connect, Result.Code: 283 }]);
+        var quickFallback = new Queue<Report?>([refused, refused, fallbackReady]);
+        QuickOutcome quickFallbackResult = QuickRepair.RunSharedAsync(new(target.Path, true, false), target,
+            () => Task.FromResult(quickFallback.Dequeue()), action => Task.FromResult(action == Repair.Connect
+                ? new ActionResult("Windows could not add the connection.", Code: 283)
+                : new ActionResult("Windows created the local queue.", Verified: true))).GetAwaiter().GetResult();
+        Check("Check and fix reports ready after the Local Port fallback replaces a refused connection",
+            quickFallbackResult.Ready && quickFallbackResult.Detail.Contains("Office Printer (PRINT01)", StringComparison.Ordinal)
+            && !QuickRepair.RunSharedAsync(new(target.Path, true, true), target, () => Task.FromResult<Report?>(fallbackReady),
+                _ => Task.FromResult(new ActionResult("Unused.", Verified: true))).GetAwaiter().GetResult().Ready);
+        string fallbackJson = SharedRepair.SerializeReport(target, TaskKind.Connect, 283, fallbackReady,
+            DecisionFor(TaskKind.Connect, fallbackReady, 283), null, false, fallbackRun);
+        Check("Local Port fallback names stay out of exported reports and helpers reject unsafe input",
+            fallbackJson.Contains("\"LocalPortQueuePresent\": true", StringComparison.Ordinal)
+            && !fallbackJson.Contains("PRINT01", StringComparison.OrdinalIgnoreCase)
+            && NativePrinting.LocalPortQueueName(new("print01.example", "A,B")) == "A B (print01)"
+            && NativePrinting.LocalPortQueueName(new("10.14.13.35", "Epson")) == "Epson (10.14.13.35)"
+            && NativePrinting.IsGuest("Guest") && NativePrinting.IsGuest(@"06-CLERK6\guest") && !NativePrinting.IsGuest("printuser")
+            && NativePrinting.CreateLocalPortQueue(@"\\localhost\Printer", "Driver") == 87
+            && NativePrinting.CreateLocalPortQueue(@"\\PRINT01\Printer", "") == 87);
+
+        ReportSummary failing = ReportSummary.Build(target, refused with { Queue = new(283) }, DecisionFor(TaskKind.Connect, refused with { Queue = new(283) }));
+        Report working = healthy with { Connectivity = refused.Connectivity };
+        ReportSummary passing = ReportSummary.Build(target, working, DecisionFor(TaskKind.Connect, working));
+        ReportSummary unconfirmed = ReportSummary.Build(target, healthy, DecisionFor(TaskKind.Connect, healthy));
+        Check("The checklist marks each step, names the action to click and only reports working when every check passed",
+            !failing.Healthy && failing.NextStep.StartsWith("Click \"Create local print queue\"", StringComparison.Ordinal)
+            && failing.Checks.Single(check => check.Label.StartsWith("The printer queue", StringComparison.Ordinal)) is { State: CheckState.Fail } queueLine
+            && queueLine.Note!.Contains("0x0000011B", StringComparison.Ordinal)
+            && failing.Checks.Single(check => check.Label.Contains("sign in", StringComparison.Ordinal)).State == CheckState.Pass
+            && passing.Healthy && passing.Checks.All(check => check.State == CheckState.Pass)
+            && !unconfirmed.Healthy && unconfirmed.Checks.Any(check => check.State == CheckState.Unknown)
+            && ReportSummary.Build(target, fallbackReady with { HostCredentialSaved = false },
+                DecisionFor(TaskKind.Connect, fallbackReady with { HostCredentialSaved = false })).Checks.Any(check => check.State == CheckState.Fail
+                    && check.Label.Contains("saved account", StringComparison.Ordinal)));
+
+        ReportSummary quickShared = QuickRepair.Summarize(new(target.Path, true, false), quickFallbackResult);
+        string quickText = QuickRepair.SummaryText(quickShared, quickFallbackResult.Steps);
+        Check("Check and fix shows the same checklist, marks the replaced connection and lists what Kumpuni did",
+            quickShared.Healthy && quickShared.Headline == quickFallbackResult.Title
+            && quickShared.Checks.Any(check => check.Label.Contains("local queue", StringComparison.Ordinal) && check.State == CheckState.Pass)
+            && quickFallbackResult.Steps is [{ Verified: true } replaced, { Verified: true }] && replaced.Message.Contains("0x0000011B", StringComparison.Ordinal)
+            && quickText.StartsWith("✔ RESULT: WORKING", StringComparison.Ordinal) && quickText.Contains("WHAT KUMPUNI DID", StringComparison.Ordinal));
+
         QueueJobs counts = NativePrinting.SummarizeJobs([0x3, 0x8, 0x200, 0x10, 0x80], 0, 5);
         Check("Job audit counts spool flags without exposing job identity",
             counts is { Sampled: 5, Paused: 1, Blocked: 2, Printing: 2, SampleLimitReached: true });

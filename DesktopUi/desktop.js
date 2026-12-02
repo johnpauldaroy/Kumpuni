@@ -105,6 +105,73 @@ function renderProgress(data) {
   setStep(data.phase, 'active', data.message);
 }
 
+const marks = { pass: '✔', fail: '✘', unknown: '?' };
+
+function hexCode(code) {
+  return '0x' + (code >>> 0).toString(16).toUpperCase().padStart(8, '0') + ' (' + code + ')';
+}
+
+function checkItem(state, text, note) {
+  const item = document.createElement('li');
+  item.className = 'check ' + state;
+  const mark = document.createElement('span');
+  mark.className = 'mark';
+  mark.setAttribute('aria-hidden', 'true');
+  mark.textContent = marks[state];
+  const body = document.createElement('div');
+  const label = document.createElement('strong');
+  label.textContent = text;
+  body.append(label);
+  if (note) {
+    const detail = document.createElement('p');
+    detail.textContent = note;
+    body.append(detail);
+  }
+  item.setAttribute('aria-label', (state === 'pass' ? 'Passed: ' : state === 'fail' ? 'Failed: ' : 'Not confirmed: ') + text);
+  item.append(mark, body);
+  return item;
+}
+
+function section(title, content) {
+  const heading = document.createElement('h3');
+  heading.textContent = title;
+  return [heading, ...content];
+}
+
+// Result, what to do, what Kumpuni did and the checklist, in that order.
+function renderSummary(summary, steps) {
+  const panel = document.createElement('div');
+  panel.id = 'repairDetail';
+  panel.className = 'report-summary ' + (summary.healthy ? 'healthy' : 'attention');
+  const result = document.createElement('p');
+  result.className = 'result';
+  result.textContent = (summary.healthy ? '✔ Working' : '✘ Needs attention') + ': ' + summary.headline;
+
+  const next = document.createElement('p');
+  next.textContent = summary.nextStep;
+  const owner = document.createElement('p');
+  owner.className = 'owner';
+  owner.textContent = 'Who should do it: ' + summary.owner;
+  panel.append(result, ...section('What to do', [next, owner]));
+
+  if (steps.length) {
+    const actions = document.createElement('ul');
+    actions.className = 'checklist';
+    for (const step of steps)
+      actions.append(checkItem(step.verified ? 'pass' : 'fail', step.action,
+        step.message + (step.code ? ' Windows error ' + hexCode(step.code) + '.' : '')));
+    panel.append(...section('What Kumpuni did', [actions]));
+  }
+
+  if (summary.checks.length) {
+    const checks = document.createElement('ul');
+    checks.className = 'checklist';
+    for (const check of summary.checks) checks.append(checkItem(check.state, check.label, check.note));
+    panel.append(...section('Checks', [checks]));
+  }
+  return panel;
+}
+
 function renderOutcome(outcome) {
   hasReport = true;
   status.textContent = outcome.title;
@@ -117,23 +184,7 @@ function renderOutcome(outcome) {
   setStep(1, applied && !confirmed ? 'blocked' : 'complete', repairStatus);
   setStep(2, outcome.ready ? 'complete' : 'blocked', outcome.detail);
   byId('repairDetail')?.remove();
-  if (applied) {
-    const detail = document.createElement('details');
-    detail.id = 'repairDetail';
-    detail.className = 'queue-result';
-    const summary = document.createElement('summary');
-    summary.textContent = 'Repair actions';
-    detail.append(summary);
-    const actions = document.createElement('ul');
-    for (const step of outcome.steps) {
-      const item = document.createElement('li');
-      const code = step.code ? ' (Windows ' + step.code + ')' : '';
-      item.textContent = step.action + ': ' + step.message + code;
-      actions.append(item);
-    }
-    detail.append(actions);
-    byId('last-check').append(detail);
-  }
+  if (outcome.summary) byId('last-check').append(renderSummary(outcome.summary, outcome.steps));
   byId('knownIssues')?.remove();
   if (outcome.knownIssues?.length) {
     const known = document.createElement('details');

@@ -62,3 +62,22 @@ body:has(#setup[open]) { overflow: hidden; }
   .desktop-app .sidebar-foot { display: flex; gap: 4px; }
   .desktop-app .overview { grid-template-columns: 1fr; }
 }
+/* Check and fix summary: result, what to do, what Kumpuni did and the checklist. */
+.report-summary { margin-top: 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); }
+.report-summary.attention { border-color: #e7c2bb; }
+.report-summary .result { margin: 0 0 6px; font-weight: 700; font-size: 15px; }
+.report-summary.healthy .result { color: var(--green); }
+.report-summary.attention .result { color: #a3261a; }
+.report-summary h3 { margin: 12px 0 5px; font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.report-summary p { margin: 2px 0; }
+.report-summary .owner { color: var(--muted); font-size: 12px; }
+.report-summary .checklist { list-style: none; margin: 0; padding: 0; display: grid; gap: 5px; }
+.report-summary .check { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 6px; align-items: start; }
+.report-summary .check strong { font-weight: 600; }
+.report-summary .check p { color: var(--muted); font-size: 12px; }
+.report-summary .mark { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; font-size: 12px; font-weight: 700; }
+.report-summary .pass .mark { background: var(--mint); color: var(--green); }
+.report-summary .fail .mark { background: #fbe3df; color: #a3261a; }
+.report-summary .unknown .mark { background: #fbf1d6; color: #7a5a00; }
+.report-summary p, .report-summary .check strong { color: var(--ink); }
+.report-summary .owner, .report-summary .check p { color: var(--muted); }

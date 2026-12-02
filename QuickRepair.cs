@@ -83,6 +83,8 @@ internal static class QuickRepair
                 return AttemptAsync(() => HostSignIn.SignInAsync(target, Form.ActiveForm));
             if (action == Repair.RestoreTcpPrintRpc)
                 return AttemptAsync(() => RpcTransportRepair.ConfirmAsync(target, Form.ActiveForm));
+            if (action == Repair.LocalPortQueue)
+                return AttemptAsync(() => LocalPortFallback.ApplyAsync(target, Form.ActiveForm));
             if (action == Repair.SecureHostSharing && MessageBox.Show(Form.ActiveForm,
                 "Enable the required Private printer sharing rules and firewall on this host? Kumpuni switches a Public network to Private if needed. "
                 + "Continue only on a network you trust.", MainForm.ActionLabel(action), MessageBoxButtons.OKCancel,
@@ -105,11 +107,14 @@ internal static class QuickRepair
         SharedRepairRun run = await SharedRepair.ExecuteAsync(task, target, first, null, false, Apply, Verify, recoverStaleCache: true);
         Report last = run.Final ?? first;
         Decision finding = Diagnose.Choose(task, target, last, null);
-        bool clean = run.Final is not null && run.Steps.All(step => step.Result.Verified && step.StateMatches != false);
+        bool clean = run.Final is not null && run.Steps.All(step => step.Result.Verified && step.StateMatches != false
+            || LocalPortFallback.Superseded(step, run.Steps));
         bool ready = clean && IsSharedReady(profile, target, last);
         string title = ready ? "Your printer is ready" : finding.Finding;
         string detail = ready ? last.Sharing?.LocalHost == true
             ? "Windows verified that this PC publishes the selected printer. Print from the affected computer to verify output."
+            : last.LocalPortQueue is string localQueue
+            ? $"Windows refused the standard shared connection, so Kumpuni set up the local queue \"{localQueue}\". Print from that queue."
             : "Windows verified the connection and queue. Print a document to confirm physical output."
             : run.Final is null ? run.Summary : finding.Details;
 
@@ -130,7 +135,10 @@ internal static class QuickRepair
             detail = failed.Message;
         }
         return new(title, detail, ready,
-            run.Steps.Select(step => new QuickStep(MainForm.ActionLabel(step.Action),
+            run.Steps.Select(step => LocalPortFallback.Superseded(step, run.Steps)
+                ? new QuickStep(MainForm.ActionLabel(step.Action), true, step.Result.Code,
+                    "Windows refused the standard connection (0x0000011B), so Kumpuni set up a local print queue instead.")
+                : new QuickStep(MainForm.ActionLabel(step.Action),
                 step.Result.Verified && step.StateMatches != false, step.Result.Code,
                 step.StateMatches == false && step.Action == Repair.SignInToHost
                     ? "Windows still could not authenticate the print connection."
@@ -169,6 +177,10 @@ internal static class QuickRepair
                 && report.Advanced?.FirewallRules?.PrivatePrintRuleDisabled() != true
                 && report.Advanced?.Queue?.Jobs.Blocked is not > 0
                 && report.Advanced?.Queue?.Permissions.Dacl is not "Empty";
+        // The Local Port queue replaces the connection; the saved default stays a separate choice for that queue.
+        if (report.LocalPortQueue is not null && report.Inventory is { InventoryError: 0 } fallback
+            && !fallback.Connections.Any(value => Diagnose.Same(value, target.Path)))
+            return !profile.MakeDefault || fallback.DefaultError == 0 && Diagnose.Same(fallback.Default, report.LocalPortQueue);
         return report.Queue is { Code: 0, DetailsError: 0, DriverKnown: true, PortKnown: true, QueueStatus: uint status }
             && (status & Diagnose.QueueNeedsAttention) == 0
             && report.Inventory is { InventoryError: 0 } inventory
@@ -245,6 +257,65 @@ internal static class QuickRepair
         return ("This printer needs attention", "Check that Windows has a suitable driver and port for the selected queue.");
     }
 
+    // The same checklist as Shared printer repair, with the one-click result as the headline.
+    public static ReportSummary Summarize(PrinterProfile profile, QuickOutcome outcome)
+    {
+        if (profile.Shared && Target.Parse(profile.Queue) is Target target && outcome.SharedReport is Report report
+            && outcome.Decision is Decision decision)
+        {
+            ReportSummary shared = ReportSummary.Build(target, report, decision);
+            return shared with { Healthy = outcome.Ready, Headline = outcome.Title, NextStep = outcome.Detail };
+        }
+        if (profile.Shared)
+            return new(outcome.Ready, outcome.Title, outcome.Detail, "You, or your IT administrator", []);
+
+        QuickLocalEvidence? state = outcome.LocalAfter ?? outcome.LocalBefore;
+        QueueProbe? probe = state?.Probe;
+        var checks = new List<CheckLine>
+        {
+            Line(state?.Spooler.State is uint spooler ? spooler == 4 : null, "Print Spooler is running on this PC",
+                "Windows cannot print while it is stopped."),
+            Line(probe is null ? null : probe.OpenError == 0, "The printer is installed in Windows",
+                probe is { OpenError: not 0 } ? $"Windows error {Diagnose.CodeText(probe.OpenError)}." : null),
+            Line(probe is { OpenError: 0 } ? probe.DetailsError == 0 : null, "Windows can read the printer settings",
+                probe is { DetailsError: not 0 } ? $"Windows error {Diagnose.CodeText(probe.DetailsError)}." : null),
+            Line(probe?.Details is QueueDetails details ? ConsoleHealth.Health(details) != QueueHealth.Attention : null,
+                "The printer reports no paused, offline or paper problem", "Check the printer display and its queue in Windows."),
+            Line(state is null || probe?.Details is null ? null : state.PortKind is not (PortKind.Unknown or PortKind.Virtual),
+                "The printer has a usable connection (port)", "The queue points to a virtual or unknown output."),
+        };
+        if (profile.MakeDefault)
+            checks.Add(Line(state?.IsDefault, "The printer is the Windows default", "Check Let Windows manage my default printer."));
+        return new(outcome.Ready, outcome.Title, outcome.Detail, "You, or your IT administrator", checks.ToArray());
+
+        static CheckLine Line(bool? passed, string label, string? failure) => passed switch
+        {
+            true => new(CheckState.Pass, label),
+            false => new(CheckState.Fail, label, failure),
+            null => new(CheckState.Unknown, label, "Not checked or Windows did not answer.")
+        };
+    }
+
+    // Plain text for the Windows fallback view and for copying.
+    public static string SummaryText(ReportSummary summary, QuickStep[] steps)
+    {
+        var text = new System.Text.StringBuilder()
+            .AppendLine(summary.Healthy ? "✔ RESULT: WORKING" : "✘ RESULT: NEEDS ATTENTION")
+            .AppendLine(summary.Headline).AppendLine()
+            .AppendLine("WHAT TO DO").AppendLine(summary.NextStep).AppendLine($"Who should do it: {summary.Owner}");
+        if (steps.Length > 0)
+        {
+            text.AppendLine().AppendLine("WHAT KUMPUNI DID");
+            foreach (QuickStep step in steps)
+                text.AppendLine($"{(step.Verified ? "✔" : "✘")} {step.Action}. {step.Message}"
+                    + (step.Code is int code and not 0 ? $" (Windows error {Diagnose.CodeText(code)})" : ""));
+        }
+        text.AppendLine().AppendLine("CHECKS");
+        foreach (CheckLine check in summary.Checks)
+            text.AppendLine($"{check.Symbol}  {check.Label}" + (check.Note is string note ? $"\n     {note}" : ""));
+        return text.ToString().TrimEnd();
+    }
+
     public static string Serialize(PrinterProfile profile, QuickOutcome outcome)
     {
         if (profile.Shared && Target.Parse(profile.Queue) is Target target && outcome.SharedReport is Report report
@@ -257,6 +328,7 @@ internal static class QuickRepair
         return JsonSerializer.Serialize(new
         {
             SchemaVersion = 1, ReportType = "QuickPrinterCheck", outcome.RanAt, outcome.Ready, outcome.Title, outcome.Detail,
+            Checks = Summarize(profile, outcome).Checks.Select(check => new { State = check.State.ToString(), check.Label, check.Note }),
             Actions = outcome.Steps, Before = RedactLocal(outcome.LocalBefore), After = RedactLocal(outcome.LocalAfter)
         }, new JsonSerializerOptions { WriteIndented = true });
     }

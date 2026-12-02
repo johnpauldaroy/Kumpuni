@@ -119,13 +119,14 @@ internal static class Worker
         Task<Inventory> inventory = Task.Run(NativePrinting.ReadInventory);
         Task<SharingEvidence> sharing = Task.Run(() => SharingSettings.ReadAsync(target));
         Task<ConnectivityEvidence> connectivity = Task.Run(() => Connectivity.CollectAsync(target));
+        Task<string?> localPortQueue = Task.Run(() => SharingSettings.IsLocalHost(target) ? null : NativePrinting.FindLocalPortQueue(target.Path));
 
         // Preserve the transport and service evidence when the Windows print probe stalls.
         Task completed = await Task.WhenAny(queue, Task.Delay(TimeSpan.FromSeconds(10)));
         Observation? live = queue.IsCompletedSuccessfully ? (await queue).Observation() : null;
         LiveQueueFailure? queueFailure = live is null
             ? new(Volatile.Read(ref queueCall), queue.IsFaulted || completed == queue ? 13 : 1460) : null;
-        await Task.WhenAny(Task.WhenAll(events, inventory, sharing, advanced, connectivity), Task.Delay(TimeSpan.FromSeconds(10)));
+        await Task.WhenAny(Task.WhenAll(events, inventory, sharing, advanced, connectivity, localPortQueue), Task.Delay(TimeSpan.FromSeconds(10)));
         (PrintEvent[] Events, bool Available) printEvents = events.IsCompletedSuccessfully ? events.Result : ([], false);
         Inventory? current = inventory.IsCompletedSuccessfully ? inventory.Result : null;
         Observation? cached = null;
@@ -139,7 +140,9 @@ internal static class Worker
         return new(machine, current, await network, live,
             printEvents.Events, printEvents.Available, queueFailure?.Describe(), ReadPolicy(),
             sharing.IsCompletedSuccessfully ? sharing.Result : null, advanced.IsCompletedSuccessfully ? advanced.Result : null, cached,
-            connectivity.IsCompletedSuccessfully ? connectivity.Result : null, queueFailure);
+            connectivity.IsCompletedSuccessfully ? connectivity.Result : null, queueFailure,
+            localPortQueue.IsCompletedSuccessfully ? localPortQueue.Result : null,
+            SharingSettings.IsLocalHost(target) ? null : LocalPortFallback.HasSavedCredential(target.Host));
     }
 
     public static async Task<ConsoleSnapshot> ScanConsoleAsync()
@@ -344,6 +347,8 @@ internal static class Worker
                 (TechnicianAction.GrantPrint, [string name, string account]) => NativePrinting.GrantQueuePrint(name, account),
                 (TechnicianAction.PreparePrintingAccount, [string queuePath]) when Target.Parse(queuePath) is Target target =>
                     PrintingAccount.Prepare(target),
+                (TechnicianAction.CreateLocalPortQueue, [string sharePath, string driver]) =>
+                    NativePrinting.CreateLocalPortQueue(sharePath, driver),
                 (TechnicianAction.ResumeJob or TechnicianAction.RestartJob or TechnicianAction.CancelJob,
                     [string name, string number, string stamp]) when uint.TryParse(number, out uint id) && id > 0
                     && stamp.Length == 17 && stamp.All(char.IsAsciiDigit) => NativePrinting.ChangeQueueJob(name, id, stamp, action switch

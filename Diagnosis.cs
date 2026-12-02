@@ -6,7 +6,7 @@ namespace Kumpuni;
 
 internal enum TaskKind { Connect, Default, Print }
 internal enum Repair { None, Connect, Reconnect, SetDefault, TestPage, StartSpooler, StartHostSpooler, StartLanmanServer, RestoreRpcPrivacy, SignInToHost,
-    EnableSmbClient, EnableSmbServer, SecureHostSharing, RestoreTcpPrintRpc }
+    EnableSmbClient, EnableSmbServer, SecureHostSharing, RestoreTcpPrintRpc, LocalPortQueue }
 
 internal sealed record Target(string Host, string Share)
 {
@@ -75,7 +75,8 @@ internal sealed record LiveQueueFailure(string? WindowsCall, int Error)
 internal sealed record Report(Machine Machine, Inventory? Inventory, NetworkEvidence? Network,
     Observation? Queue, PrintEvent[] Events, bool EventsAvailable, string? UnavailableReason, PrintPolicy? Policy = null,
     SharingEvidence? Sharing = null, AdvancedSharing? Advanced = null, Observation? CachedQueue = null,
-    ConnectivityEvidence? Connectivity = null, LiveQueueFailure? LiveQueueFailure = null);
+    ConnectivityEvidence? Connectivity = null, LiveQueueFailure? LiveQueueFailure = null, string? LocalPortQueue = null,
+    bool? HostCredentialSaved = null);
 internal sealed record Decision(string Finding, string Owner, string Details, Repair Action = Repair.None);
 internal sealed record ActionResult(string Message, bool Verified = false, int? Code = null, string? JobState = null);
 internal sealed record WorkerReply(Report? Report = null, Inventory? Inventory = null, ActionResult? Action = null,
@@ -261,6 +262,9 @@ internal static class Diagnose
                 1797 or 3013 or 3014 or 3016 or 3019 or 3021 => DriverDecision(report.Policy),
                 3022 => new("Windows reports that the selected printer cannot be shared.", "Print host operator",
                     "Review the queue and driver on the host and use a shareable Windows printer queue."),
+                LocalPortFallback.ConnectionRefused when report.LocalPortQueue is string existing => report.HostCredentialSaved == false
+                    ? LocalPortFallback.NeedsCredential(existing) : LocalPortFallback.InUse(existing),
+                LocalPortFallback.ConnectionRefused when LocalPortFallback.Eligible(report) => LocalPortFallback.Offer(),
                 283 => new("The live print connection failed with 0x0000011B.", "Print host operator or IT",
                     "Compare the client and host builds, confirm both spoolers and check RPC transport and authentication policy."),
                 _ => new("Windows could not open the selected queue.", "Print host operator or IT",
@@ -280,6 +284,10 @@ internal static class Diagnose
 
         if (!connected)
         {
+            if (report.LocalPortQueue is string localQueue)
+                return report.HostCredentialSaved == false ? LocalPortFallback.NeedsCredential(localQueue) : LocalPortFallback.InUse(localQueue);
+            if (reported == LocalPortFallback.ConnectionRefused && LocalPortFallback.Eligible(report))
+                return LocalPortFallback.Offer();
             if (driverEvent || reported is 1797 or 3013 or 3014 or 3016 or 3019 or 3021)
                 return DriverDecision(report.Policy);
             if (reported == 6)

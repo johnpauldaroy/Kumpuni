@@ -548,15 +548,9 @@ internal sealed class QuickRepairPanel : UserControl
             attempted && !verified ? attention : KumpuniTheme.Muted);
         SetPhase(QuickPhase.Verify, report.Ready ? "Ready" : inspected ? "Needs attention" : "Unavailable",
             report.Ready ? KumpuniTheme.Primary : attention);
-        var text = new StringBuilder(report.Detail);
-        foreach (QuickStep step in report.Steps)
-        {
-            text.AppendLine().AppendLine().Append(step.Action).Append(step.Verified ? "  |  Verified" : "  |  Check needed")
-                .AppendLine().Append(step.Message);
-            if (step.Code is int code && code != 0)
-                text.Append($" (Windows {code})");
-        }
-        _resultDetail.Text = text.ToString();
+        _resultDetail.Text = _profile is PrinterProfile saved
+            ? QuickRepair.SummaryText(QuickRepair.Summarize(saved, report), report.Steps)
+            : report.Detail;
     }
 
     private void ShowProgress(QuickProgress progress)
