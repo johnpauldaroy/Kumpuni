@@ -168,6 +168,11 @@ internal static class Diagnose
                 "Windows reported a security package error while opening the print server. Save an authorized host account as a Windows credential "
                 + "for this user, then check print RPC and the selected queue again.", Repair.SignInToHost);
 
+        if (queue is null && report.Connectivity is { PrintServerError: 0, Session: { Error: 0, SharePublished: true } })
+            return new("The selected queue did not respond in time, but the print server opened.", "Client user or print host operator",
+                "The printer share is listed. If the connection is already installed, try printing a short document. "
+                + "If it stalls, check the selected queue on the host and diagnose again.");
+
         if (queue is null)
             return new("The live queue check did not complete.", "Client user or IT",
                 "Check host availability and retry diagnosis. No repair is available until the selected queue is verified.");

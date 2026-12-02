@@ -267,6 +267,17 @@ internal static class Checks
             && RpcTransportRepair.DescribeResult(RpcTransportRepair.ManagementBlock(null)) is { Verified: false, Code: 1359 }
             && SharedRepair.SerializeReport(target, TaskKind.Connect, null, managementUnknown, DecisionFor(TaskKind.Connect, managementUnknown),
                 null, false, null).Contains("IsDeviceRegisteredWithManagement"));
+        Check("An empty S_FALSE Entra result permits the MDM check and failures keep management unresolved",
+            RpcTransportRepair.EntraCheckCompleted(1, hasJoinInfo: false)
+            && RpcTransportRepair.EntraCheckCompleted(0, hasJoinInfo: true)
+            && !RpcTransportRepair.EntraCheckCompleted(1, hasJoinInfo: true)
+            && !RpcTransportRepair.EntraCheckCompleted(unchecked((int)0x80070005), hasJoinInfo: false));
+        Check("A listed share and reachable print server distinguish a queue timeout without offering a policy change",
+            DecisionFor(TaskKind.Connect, managementUnknown with
+            {
+                Machine = machine with { Build = 19045 }, Queue = null, Inventory = connected with { Default = target.Path },
+                Connectivity = managementUnknown.Connectivity! with { PrintServerError = 0 }
+            }) is { Action: Repair.None } queueTimeout && queueTimeout.Finding.Contains("the print server opened"));
         Report rpcBlocked = ipcOpened with
         {
             Inventory = absent,

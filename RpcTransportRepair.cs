@@ -52,6 +52,10 @@ internal static class RpcTransportRepair
 
     internal static int ManagementBlock(bool? managed) => managed switch { true => Managed, false => 0, null => ManagementUnverified };
 
+    // A successful empty Entra result still requires the independent MDM check.
+    internal static bool EntraCheckCompleted(int result, bool hasJoinInfo) =>
+        result == 0 || result == 1 && !hasJoinInfo; // S_OK or S_FALSE with no result.
+
     internal static RpcManagementCheck ReadManagement()
     {
         string source = nameof(NetGetJoinInformation);
@@ -71,7 +75,7 @@ internal static class RpcTransportRepair
             result = NetGetAadJoinInformation(null, out IntPtr joinInfo);
             try
             {
-                if (result != 0)
+                if (!EntraCheckCompleted(result, joinInfo != IntPtr.Zero))
                     return new(null, source, result);
                 if (joinInfo != IntPtr.Zero)
                 {
